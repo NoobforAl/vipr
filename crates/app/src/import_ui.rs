@@ -644,10 +644,11 @@ pub fn view(state: &State, t: Tokens) -> Element<'_, Msg> {
         }
     }
 
-    let mut dialog = Column::new()
-        .spacing(14)
-        .push(header)
-        .push(scrollable(body.padding(iced::Padding::ZERO.right(12))).height(Length::Shrink));
+    let mut dialog = Column::new().spacing(14).push(header).push(
+        scrollable(body.padding(iced::Padding::ZERO.right(12)))
+            .height(Length::Shrink)
+            .style(theme::scroll(t)),
+    );
     if let Some(error) = &state.error {
         dialog = dialog.push(content_text(error, 13.0, t.bad));
     }

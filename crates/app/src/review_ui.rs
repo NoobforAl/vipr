@@ -932,7 +932,10 @@ fn table_view<'a>(state: &'a State, table: &'a Table, t: Tokens) -> Element<'a, 
 
     column![
         head,
-        scrollable(rows).id(ROWS_ID).height(Length::Fill),
+        scrollable(rows)
+            .id(ROWS_ID)
+            .height(Length::Fill)
+            .style(theme::scroll(t)),
         pager
     ]
     .spacing(12)

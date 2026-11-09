@@ -1367,7 +1367,7 @@ fn transcript_area<'a>(state: &'a State, t: Tokens) -> Element<'a, Msg> {
             .style(theme::ghost(t)),
         );
     }
-    container(scrollable(list))
+    container(scrollable(list).style(theme::scroll(t)))
         .width(Length::Fill)
         .height(Length::Fill)
         .align_y(Alignment::Center)

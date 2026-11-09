@@ -14,6 +14,8 @@ use engine::project::{CompareSource, ProjectPaths};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Page {
     Home,
+    /// The open project, the recent ones and the open project's history.
+    Projects,
     Transcript(u64),
     Player(u64),
     /// Opens the newest compare file of that job (`review_ui::open`).

@@ -727,9 +727,9 @@ pub fn view<'a>(
         scrollable(list)
             .id(Id::new(TIMELINE))
             .direction(Direction::Vertical(
-                Scrollbar::new().width(6).scroller_width(6),
+                Scrollbar::new().width(8).scroller_width(8),
             ))
-            .style(theme::dark_scroll(t))
+            .style(theme::scroll(t))
             .on_scroll(|v| Msg::Scrolled(v.absolute_offset().y, v.bounds().height))
             .height(Length::Fill)
             .into()

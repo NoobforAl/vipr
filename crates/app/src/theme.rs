@@ -509,22 +509,32 @@ pub fn volume_slider(t: Tokens, height: f32) -> impl Fn(&Theme, slider::Status) 
 /// Width of the seek bar's marker. Ticks on the bar have to be inset by half of it to line up.
 pub const SEEK_MARKER_WIDTH: u16 = 4;
 
-/// Scrollbars that belong on a dark panel, in any app theme.
-pub fn dark_scroll(t: Tokens) -> impl Fn(&Theme, scrollable::Status) -> scrollable::Style {
+/// Scrollbars: a track you can see and a thumb that stands out from it, brighter when the pointer is over it and in
+/// the accent colour while it is dragged. The default ones are a dark grey on a dark panel and are hard to find.
+pub fn scroll(t: Tokens) -> impl Fn(&Theme, scrollable::Status) -> scrollable::Style {
     move |theme, status| {
         let mut style = scrollable::default(theme, status);
-        let scroller = scrollable::Scroller {
-            background: Background::Color(t.rule),
+        let thumb = match status {
+            scrollable::Status::Dragged { .. } => t.accent,
+            scrollable::Status::Hovered { .. } => t.faint,
+            _ => mix(t.rule, t.faint, 0.6),
+        };
+        let rail = scrollable::Rail {
+            background: Some(Background::Color(with_alpha(t.well, 0.7))),
             border: Border {
-                radius: border::radius(2),
+                radius: border::radius(4),
                 ..Default::default()
             },
+            scroller: scrollable::Scroller {
+                background: Background::Color(thumb),
+                border: Border {
+                    radius: border::radius(4),
+                    ..Default::default()
+                },
+            },
         };
-        style.vertical_rail = scrollable::Rail {
-            background: None,
-            border: Border::default(),
-            scroller,
-        };
+        style.vertical_rail = rail;
+        style.horizontal_rail = rail;
         style
     }
 }

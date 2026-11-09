@@ -83,7 +83,6 @@ pub struct State {
     asking: Option<After>,
     /// The user answered it, so closing goes ahead.
     pub close_confirmed: bool,
-    history_open: bool,
     history: Vec<Entry>,
     /// Counts opens, so clips still loading for an earlier project are dropped.
     generation: u64,
@@ -123,7 +122,6 @@ pub enum Msg {
     Move(u64, isize),
     Undo,
     Redo,
-    ToggleHistory,
     /// A new combination of all the recordings, in their order.
     SeqNew,
     SeqRename(u64, String),
@@ -871,10 +869,6 @@ impl App {
                 self.ws_export_sequence(id);
                 Task::none()
             }
-            Msg::ToggleHistory => {
-                self.workspace.history_open = !self.workspace.history_open;
-                Task::none()
-            }
             Msg::AnswerSave => {
                 let Some(after) = self.workspace.asking.clone() else {
                     return Task::none();
@@ -992,14 +986,17 @@ impl App {
         items.push(small("Save as...", has_clips.then_some(Msg::SaveAs)));
         items.push(small("Undo", ws.undo.next_undo().map(|_| Msg::Undo)));
         items.push(small("Redo", ws.undo.next_redo().map(|_| Msg::Redo)));
-        items.push(small(
-            if ws.history_open {
-                "Hide history"
-            } else {
-                "History"
-            },
-            ws.open.is_some().then_some(Msg::ToggleHistory),
-        ));
+        items.push(
+            button(text("History").size(13))
+                .padding([6, 12])
+                .style(theme::outline_btn(t))
+                .on_press_maybe(
+                    ws.open
+                        .is_some()
+                        .then_some(Message::Go(crate::Page::Projects)),
+                )
+                .into(),
+        );
         // The row wraps, so on a narrow window the buttons drop to a second line instead of running off the edge.
         let bar = row(items)
             .spacing(8)
@@ -1026,7 +1023,7 @@ impl App {
                             .on_press(Message::Workspace(Msg::Restore)),
                         button(text("Discard").size(12))
                             .padding([6, 12])
-                            .style(theme::ghost(t))
+                            .style(theme::outline_btn(t))
                             .on_press(Message::Workspace(Msg::Discard)),
                     ]
                     .spacing(10)
@@ -1037,10 +1034,204 @@ impl App {
                 .style(theme::card(t)),
             );
         }
-        if ws.history_open {
-            col = col.push(self.ws_history(t));
-        }
         col.into()
+    }
+
+    /// The Projects page: the open project, the ones opened lately, and what has happened in the open one.
+    pub(crate) fn ws_projects_page(&self, t: Tokens, narrow: bool) -> Element<'_, Message> {
+        let ws = &self.workspace;
+        let action = |label: &'static str, msg: Option<Message>| -> Element<'static, Message> {
+            button(text(label).size(13))
+                .padding([6, 12])
+                .style(theme::outline_btn(t))
+                .on_press_maybe(msg)
+                .into()
+        };
+        let heading = |label: &'static str| text(label).size(15).font(semibold()).color(t.text);
+
+        let title = column![
+            text("Projects").size(22).font(semibold()).color(t.text),
+            text("A project keeps your recordings, combinations and history together.")
+                .size(13)
+                .color(t.muted),
+        ]
+        .spacing(4)
+        .width(Length::Fill);
+        let actions = row![
+            action("New", Some(Message::Workspace(Msg::New))),
+            action("Open...", Some(Message::Workspace(Msg::Open))),
+        ]
+        .spacing(8);
+        let header: Element<'_, Message> = if narrow {
+            column![
+                button(
+                    row![
+                        icons::icon(icons::ARROW_LEFT, 16.0, t.text),
+                        text("Back").size(13)
+                    ]
+                    .spacing(6)
+                    .align_y(Alignment::Center),
+                )
+                .padding([6, 12])
+                .style(theme::outline_btn(t))
+                .on_press(Message::Back),
+                title,
+                actions
+            ]
+            .spacing(12)
+            .into()
+        } else {
+            row![title, actions]
+                .spacing(16)
+                .align_y(Alignment::Center)
+                .into()
+        };
+
+        // the open project
+        let current: Element<'_, Message> = match &ws.open {
+            Some(open) => {
+                let clips = open.data.clips.len();
+                let has_clips = clips > 0;
+                let can_save = open.dirty || (open.temporary() && has_clips);
+                let place = if open.temporary() {
+                    "Not saved yet. ViPr keeps it for you until you save it.".to_string()
+                } else {
+                    crate::clean_separators(&open.path.display().to_string())
+                };
+                container(
+                    row![
+                        icons::icon(icons::FOLDER, 22.0, t.accent),
+                        column![
+                            text(crate::clean_separators(&open.title()))
+                                .size(15)
+                                .font(semibold())
+                                .color(t.text),
+                            text(place).size(12).color(t.muted),
+                            text(format!(
+                                "{clips} recording{}",
+                                if clips == 1 { "" } else { "s" }
+                            ))
+                            .size(12)
+                            .color(t.muted),
+                        ]
+                        .spacing(2)
+                        .width(Length::Fill),
+                        action("Save", can_save.then_some(Message::Workspace(Msg::Save))),
+                        action(
+                            "Save as...",
+                            has_clips.then_some(Message::Workspace(Msg::SaveAs))
+                        ),
+                        button(text("Recordings").size(13))
+                            .padding([7, 14])
+                            .style(theme::primary(t))
+                            .on_press(Message::Back),
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center),
+                )
+                .padding(14)
+                .width(Length::Fill)
+                .style(theme::card(t))
+                .into()
+            }
+            None => container(
+                column![
+                    text("No project is open.").size(14).color(t.text),
+                    text("Add a recording to start one, or open a saved project below.")
+                        .size(13)
+                        .color(t.muted),
+                ]
+                .spacing(2),
+            )
+            .padding(14)
+            .width(Length::Fill)
+            .style(theme::card(t))
+            .into(),
+        };
+
+        // projects opened lately
+        let mut recent = column![].spacing(8);
+        if ws.recent.is_empty() {
+            recent = recent.push(
+                text("Projects you save or open will be listed here.")
+                    .size(13)
+                    .color(t.muted),
+            );
+        }
+        for path in &ws.recent {
+            let is_open = ws
+                .open
+                .as_ref()
+                .is_some_and(|o| !o.temporary() && &o.path == path);
+            let folder = path
+                .parent()
+                .map(|p| crate::clean_separators(&p.display().to_string()))
+                .unwrap_or_default();
+            let end: Element<'_, Message> = if is_open {
+                container(text("Open now").size(12).color(t.accent))
+                    .padding([3, 10])
+                    .style(theme::chip(t.accent))
+                    .into()
+            } else {
+                action(
+                    "Open",
+                    Some(Message::Workspace(Msg::OpenRecent(Recent(path.clone())))),
+                )
+            };
+            recent = recent.push(
+                container(
+                    row![
+                        icons::icon(icons::FOLDER, 18.0, t.muted),
+                        column![
+                            text(crate::clean_separators(&file_stem(path)))
+                                .size(14)
+                                .font(semibold())
+                                .color(t.text),
+                            text(folder).size(12).color(t.muted),
+                        ]
+                        .spacing(2)
+                        .width(Length::Fill),
+                        end,
+                    ]
+                    .spacing(12)
+                    .align_y(Alignment::Center),
+                )
+                .padding([10, 14])
+                .width(Length::Fill)
+                .style(theme::card(t)),
+            );
+        }
+
+        // what has happened in the open project
+        let history: Element<'_, Message> = if ws.open.is_some() {
+            self.ws_history(t)
+        } else {
+            text("Open or start a project to see what has happened in it.")
+                .size(13)
+                .color(t.muted)
+                .into()
+        };
+
+        scrollable(
+            container(
+                column![
+                    header,
+                    heading("Current project"),
+                    current,
+                    heading("Recent projects"),
+                    recent,
+                    heading("History"),
+                    history,
+                ]
+                .spacing(14),
+            )
+            .padding(if narrow { 16 } else { 28 })
+            .max_width(980),
+        )
+        .style(theme::scroll(t))
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into()
     }
 
     fn ws_history(&self, t: Tokens) -> Element<'_, Message> {
@@ -1065,8 +1256,7 @@ impl App {
             line = line.push(text(ago(e.t)).size(11).color(t.faint));
             list = list.push(line);
         }
-        container(scrollable(list).height(Length::Shrink))
-            .max_height(260)
+        container(list)
             .padding(12)
             .width(Length::Fill)
             .style(theme::card(t))

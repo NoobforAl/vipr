@@ -876,7 +876,7 @@ impl App {
                 Some(job) => Some(job),
                 None => return Task::none(),
             },
-            Page::Home | Page::Transcript(_) => None,
+            Page::Home | Page::Transcript(_) | Page::Projects => None,
         };
         if self.page != page {
             self.auto_open = false;
@@ -967,7 +967,7 @@ impl App {
             }
             Page::Player(_) => None,
             Page::Review(_) => review_ui::key(&self.review, &key, mods).map(Message::Review),
-            Page::Home | Page::Transcript(_) => None,
+            Page::Home | Page::Transcript(_) | Page::Projects => None,
         };
         match message {
             Some(message) => self.update(message),
@@ -1718,7 +1718,7 @@ impl App {
                         .and_then(|j| j.transcript.as_ref())
                         .filter(|t| i < t.utterances.len())
                         .map(|t| self.row_text(t, i)),
-                    Page::Home | Page::Player(_) | Page::Review(_) => None,
+                    Page::Home | Page::Projects | Page::Player(_) | Page::Review(_) => None,
                 };
                 match text {
                     Some(s) => {
@@ -2126,6 +2126,7 @@ impl App {
             let narrow = size.width < 760.0;
             let page = match self.page {
                 Page::Home => self.home_page(narrow),
+                Page::Projects => self.ws_projects_page(t, narrow),
                 Page::Transcript(id) => self.transcript_page(id),
                 Page::Player(id) => self.player_page(id),
                 Page::Review(_) => review_ui::view(&self.review, t).map(Message::Review),
@@ -2286,6 +2287,12 @@ impl App {
         r = r.push(drag);
         if narrow {
             r = r.push(
+                button(icons::icon(icons::FOLDER, 17.0, t.text))
+                    .padding([7, 9])
+                    .style(theme::ghost(t))
+                    .on_press(Message::Go(Page::Projects)),
+            );
+            r = r.push(
                 button(icons::icon(icons::SLIDERS, 17.0, t.text))
                     .padding([7, 9])
                     .style(theme::ghost(t))
@@ -2374,8 +2381,15 @@ impl App {
                     t,
                     icons::FILE_TEXT,
                     "Transcripts",
-                    !self.settings_open,
+                    !self.settings_open && self.page != Page::Projects,
                     Message::Back
+                ),
+                nav_button(
+                    t,
+                    icons::FOLDER,
+                    "Projects",
+                    !self.settings_open && self.page == Page::Projects,
+                    Message::Go(Page::Projects)
                 ),
                 nav_button(
                     t,
@@ -2552,6 +2566,7 @@ impl App {
                 .padding(if narrow { 16 } else { 28 })
                 .max_width(980),
         )
+        .style(theme::scroll(t))
         .width(Length::Fill)
         .height(Length::Fill)
         .into()
@@ -3323,10 +3338,10 @@ impl App {
                 } else {
                     icons::COPY
                 },
-                13.0,
-                if copied_here { t.ok } else { t.faint },
+                15.0,
+                if copied_here { t.ok } else { t.muted },
             ))
-            .padding([4, 6])
+            .padding([5, 7])
             .style(theme::ghost(t))
             .on_press(Message::CopyRow(i));
             if i > 0 {
@@ -3396,6 +3411,7 @@ impl App {
             .width(Length::Fill)
             .style(theme::panel(t)),
             scrollable(container(list).padding([8, 20]).max_width(980))
+                .style(theme::scroll(t))
                 .width(Length::Fill)
                 .height(Length::Fill),
         ]
@@ -3432,6 +3448,44 @@ impl App {
         Some(row(items).spacing(8).align_y(Alignment::Center).into())
     }
 
+    /// The Translate button. Greyed out, it says why on hover: nothing says that for itself.
+    fn translate_button(
+        &self,
+        id: u64,
+        again: bool,
+        has_model: bool,
+        has_target: bool,
+    ) -> Element<'_, Message> {
+        let t = self.tokens;
+        let ready = has_model && has_target;
+        let label = if again {
+            "Translate again"
+        } else {
+            "Translate"
+        };
+        let button = button(text(label).size(13))
+            .padding([7, 12])
+            .style(theme::outline_btn(t))
+            .on_press_maybe(ready.then_some(Message::Translate(id)));
+        let why = if !has_model {
+            "The translation model is not downloaded yet. Open Settings and download it first."
+        } else if !has_target {
+            "Choose a language to translate to first. It has to differ from the language spoken."
+        } else {
+            return button.into();
+        };
+        tooltip(
+            button,
+            container(text(why).size(12).color(t.text))
+                .padding([6, 10])
+                .max_width(300)
+                .style(theme::toast(t)),
+            tooltip::Position::Bottom,
+        )
+        .gap(6)
+        .into()
+    }
+
     /// What can be done with a finished result: translate it, import subtitles, review a comparison.
     fn result_actions<'a>(&'a self, id: u64, tr: &Transcript) -> Element<'a, Message> {
         let t = self.tokens;
@@ -3454,17 +3508,7 @@ impl App {
             .on_close(Message::TranslateBoxClosed)
             .input_style(theme::input(t))
             .menu_style(theme::search_menu(t)),
-            button(
-                text(if again {
-                    "Translate again"
-                } else {
-                    "Translate"
-                })
-                .size(13)
-            )
-            .padding([7, 12])
-            .style(theme::outline_btn(t))
-            .on_press_maybe((has_model && target.is_some()).then_some(Message::Translate(id))),
+            self.translate_button(id, again, has_model, target.is_some()),
             button(text("Import subtitles").size(13))
                 .padding([7, 12])
                 .style(theme::outline_btn(t))
@@ -3615,7 +3659,9 @@ impl App {
                 ]
                 .align_y(Alignment::Center)
                 .padding([0, 22]),
-                scrollable(body).height(Length::Fill),
+                scrollable(body)
+                    .style(theme::scroll(t))
+                    .height(Length::Fill),
             ]
             .spacing(14),
         )

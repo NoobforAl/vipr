@@ -469,7 +469,7 @@ fn style_section(state: &State, t: Tokens) -> Element<'_, Msg> {
     let s = &state.options.style;
     let fonts = fonts()
         .into_iter()
-        .map(|name| choice(name, s.font == name, true, Msg::Font(name.to_string()), t))
+        .map(|name| font_choice(name, s.font == name, t))
         .collect();
     let weight = vec![
         choice("Bold", s.bold, true, Msg::Bold(!s.bold), t),
@@ -658,6 +658,15 @@ fn choice<'a>(label: &str, selected: bool, enabled: bool, msg: Msg, t: Tokens) -
         .padding([5, 10])
         .style(theme::segment(t, selected))
         .on_press_maybe(enabled.then_some(msg))
+        .into()
+}
+
+/// A font choice, drawn in that font so it can be judged before it is picked.
+fn font_choice<'a>(name: &'static str, selected: bool, t: Tokens) -> Element<'a, Msg> {
+    button(text(name).size(13).font(iced::Font::with_name(name)))
+        .padding([5, 10])
+        .style(theme::segment(t, selected))
+        .on_press(Msg::Font(name.to_string()))
         .into()
 }
 
@@ -932,7 +941,9 @@ pub fn view(state: &State, t: Tokens) -> Element<'_, Msg> {
     container(
         column![
             header,
-            scrollable(body.padding(iced::Padding::ZERO.right(12))).height(height),
+            scrollable(body.padding(iced::Padding::ZERO.right(12)))
+                .height(height)
+                .style(theme::scroll(t)),
             footer,
         ]
         .spacing(14),
