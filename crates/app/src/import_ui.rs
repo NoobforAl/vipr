@@ -629,8 +629,8 @@ pub fn view(state: &State, t: Tokens) -> Element<'_, Msg> {
     let header = row![
         text("Import subtitles").size(18).color(t.text),
         space::horizontal(),
-        button(icons::icon(icons::X, 14.0, t.muted))
-            .padding(6)
+        button(icons::icon(icons::X, 16.0, t.text))
+            .padding(8)
             .style(theme::ghost(t))
             .on_press_maybe((!state.saving).then_some(Msg::Close)),
     ]
@@ -691,7 +691,7 @@ fn source_view(state: &State, t: Tokens) -> Element<'_, Msg> {
             .padding(9),
         button(text("Preview pasted text").size(13))
             .padding([6, 12])
-            .style(theme::ghost(t))
+            .style(theme::outline_btn(t))
             .on_press_maybe((!state.saving).then_some(Msg::PreviewPaste)),
     ]
     .spacing(8)

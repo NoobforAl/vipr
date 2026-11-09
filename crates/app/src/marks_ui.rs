@@ -38,7 +38,7 @@ const TIMELINE: &str = "marks-timeline";
 const LINE_HEIGHT: f32 = 18.0;
 const CUE_PADDING: f32 = 14.0;
 /// Tall enough to aim at, short enough that the lines still read as one list.
-const GAP_HEIGHT: f32 = 12.0;
+const GAP_HEIGHT: f32 = 18.0;
 const MARK_HEIGHT: f32 = 38.0;
 const NOTE_LINE_CHARS: usize = 36;
 const EDITING_HEIGHT: f32 = 104.0;
@@ -615,12 +615,12 @@ pub fn view<'a>(
     let t = tokens;
     let add = |icon: &'static str, label: &'static str, kind: MarkKind| {
         button(
-            row![icons::icon(icon, 14.0, t.muted), text(label).size(12)]
-                .spacing(4)
+            row![icons::icon(icon, 14.0, t.text), text(label).size(13)]
+                .spacing(6)
                 .align_y(Alignment::Center),
         )
-        .padding([4, 8])
-        .style(theme::flat(t, false))
+        .padding([5, 10])
+        .style(theme::action(t, false))
         .on_press_maybe(
             at.filter(|_| state.store.is_some())
                 .map(|at| Msg::Add(kind, at)),
@@ -643,13 +643,13 @@ pub fn view<'a>(
             button(
                 row![
                     icons::icon(icons::FOLLOW, 14.0, t.text),
-                    text("Follow").size(12)
+                    text("Follow").size(13)
                 ]
-                .spacing(4)
+                .spacing(6)
                 .align_y(Alignment::Center),
             )
-            .padding([4, 8])
-            .style(theme::flat(t, true))
+            .padding([5, 10])
+            .style(theme::action(t, true))
             .on_press(Msg::FollowAgain),
         );
     }
@@ -660,14 +660,10 @@ pub fn view<'a>(
             ("Redo", Msg::Redo, redo.is_some()),
         ] {
             title = title.push(
-                button(
-                    text(name)
-                        .size(12)
-                        .color(if enabled { t.muted } else { t.faint }),
-                )
-                .padding([4, 8])
-                .style(theme::flat(t, false))
-                .on_press_maybe(enabled.then_some(msg)),
+                button(text(name).size(13))
+                    .padding([5, 10])
+                    .style(theme::action(t, false))
+                    .on_press_maybe(enabled.then_some(msg)),
             );
         }
     }
@@ -685,9 +681,9 @@ pub fn view<'a>(
             "Show AI changes"
         };
         let mut changes = row![
-            button(text(label).size(12))
-                .padding([4, 8])
-                .style(theme::flat(t, state.show_changes))
+            button(text(label).size(13))
+                .padding([5, 10])
+                .style(theme::action(t, state.show_changes))
                 .on_press(Msg::ToggleChanges)
         ]
         .spacing(8)
@@ -747,7 +743,7 @@ pub fn view<'a>(
 }
 
 fn gap_row<'a>(state: &State, cues: &[SubCue], prev: Option<usize>, t: Tokens) -> Element<'a, Msg> {
-    button(center(icons::icon(icons::MARK_PLUS, 10.0, t.faint)).height(GAP_HEIGHT))
+    button(center(icons::icon(icons::MARK_PLUS, 12.0, t.muted)).height(GAP_HEIGHT))
         .padding(0)
         .width(Length::Fill)
         .height(GAP_HEIGHT)
@@ -810,10 +806,10 @@ fn cue_row<'a>(
         } else {
             icons::FLAG
         },
-        15.0,
-        if flagged { t.warn } else { t.faint },
+        16.0,
+        if flagged { t.warn } else { t.muted },
     ))
-    .padding(5)
+    .padding(7)
     .style(theme::flat(t, false))
     .on_press_maybe(state.store.is_some().then_some(Msg::ToggleFlag {
         cue: cue.id,

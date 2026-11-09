@@ -942,11 +942,14 @@ impl App {
     /// The bar above the recordings on Home: the project, and what can be done with it.
     pub(crate) fn ws_bar(&self, t: Tokens) -> Element<'_, Message> {
         let ws = &self.workspace;
-        let small = |label: &'static str, msg: Option<Msg>| {
-            button(text(label).size(12))
-                .padding([5, 10])
-                .style(theme::ghost(t))
+        // Bordered, so each one reads as a button, and so a disabled one differs from an enabled one by more than a
+        // shade of grey.
+        let small = |label: &'static str, msg: Option<Msg>| -> Element<'static, Message> {
+            button(text(label).size(13))
+                .padding([6, 12])
+                .style(theme::outline_btn(t))
                 .on_press_maybe(msg.map(Message::Workspace))
+                .into()
         };
         let name = ws
             .open
@@ -957,53 +960,52 @@ impl App {
             .open
             .as_ref()
             .is_some_and(|o| o.dirty || (o.temporary() && has_clips));
-        let mut bar = row![
-            icons::icon(icons::FOLDER, 15.0, t.muted),
-            text(crate::clean_separators(&name))
-                .size(13)
-                .font(semibold())
-                .color(t.text),
-            iced::widget::space::horizontal(),
+        let mut items: Vec<Element<'_, Message>> = vec![
+            row![
+                icons::icon(icons::FOLDER, 16.0, t.muted),
+                text(crate::clean_separators(&name))
+                    .size(14)
+                    .font(semibold())
+                    .color(t.text),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center)
+            .into(),
+            iced::widget::space().width(10).into(),
             small("New", Some(Msg::New)),
             small("Open...", Some(Msg::Open)),
-        ]
-        .spacing(6)
-        .align_y(Alignment::Center);
+        ];
         if !ws.recent.is_empty() {
             let recent: Vec<Recent> = ws.recent.iter().cloned().map(Recent).collect();
-            bar = bar.push(
+            items.push(
                 pick_list(recent, None::<Recent>, |r| {
                     Message::Workspace(Msg::OpenRecent(r))
                 })
                 .placeholder("Recent")
-                .text_size(12)
-                .padding([4, 8])
-                .style(theme::pick(t)),
+                .text_size(13)
+                .padding([6, 10])
+                .style(theme::pick(t))
+                .into(),
             );
         }
-        bar = bar
-            .push(small("Save", can_save.then_some(Msg::Save)))
-            .push(small("Save as...", has_clips.then_some(Msg::SaveAs)))
-            .push(
-                button(text("Undo").size(12))
-                    .padding([5, 10])
-                    .style(theme::ghost(t))
-                    .on_press_maybe(ws.undo.next_undo().map(|_| Message::Workspace(Msg::Undo))),
-            )
-            .push(
-                button(text("Redo").size(12))
-                    .padding([5, 10])
-                    .style(theme::ghost(t))
-                    .on_press_maybe(ws.undo.next_redo().map(|_| Message::Workspace(Msg::Redo))),
-            )
-            .push(small(
-                if ws.history_open {
-                    "Hide history"
-                } else {
-                    "History"
-                },
-                ws.open.is_some().then_some(Msg::ToggleHistory),
-            ));
+        items.push(small("Save", can_save.then_some(Msg::Save)));
+        items.push(small("Save as...", has_clips.then_some(Msg::SaveAs)));
+        items.push(small("Undo", ws.undo.next_undo().map(|_| Msg::Undo)));
+        items.push(small("Redo", ws.undo.next_redo().map(|_| Msg::Redo)));
+        items.push(small(
+            if ws.history_open {
+                "Hide history"
+            } else {
+                "History"
+            },
+            ws.open.is_some().then_some(Msg::ToggleHistory),
+        ));
+        // The row wraps, so on a narrow window the buttons drop to a second line instead of running off the edge.
+        let bar = row(items)
+            .spacing(8)
+            .align_y(Alignment::Center)
+            .wrap()
+            .vertical_spacing(8);
 
         let mut col = column![bar].spacing(10);
         if let Some((_, clips)) = &ws.restorable {
@@ -1174,19 +1176,19 @@ impl App {
         }
         let data = &open.data;
         let small = |label: &'static str, msg: Option<Msg>| {
-            button(text(label).size(12))
-                .padding([5, 10])
-                .style(theme::ghost(t))
+            button(text(label).size(13))
+                .padding([6, 12])
+                .style(theme::outline_btn(t))
                 .on_press_maybe(msg.map(Message::Workspace))
         };
         let icon_btn = |icon: &'static str, msg: Option<Msg>| {
             button(icons::icon(
                 icon,
-                13.0,
-                if msg.is_some() { t.muted } else { t.faint },
+                14.0,
+                if msg.is_some() { t.text } else { t.faint },
             ))
-            .padding(5)
-            .style(theme::ghost(t))
+            .padding(7)
+            .style(theme::outline_btn(t))
             .on_press_maybe(msg.map(Message::Workspace))
         };
         let mut col = column![
@@ -1315,10 +1317,10 @@ impl App {
             button(icons::icon(
                 icon,
                 14.0,
-                if enabled { t.muted } else { t.faint },
+                if enabled { t.text } else { t.faint },
             ))
             .padding(6)
-            .style(theme::ghost(t))
+            .style(theme::outline_btn(t))
             .on_press_maybe(enabled.then_some(Message::Workspace(Msg::Move(job, by))))
         };
         Some(

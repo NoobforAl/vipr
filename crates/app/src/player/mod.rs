@@ -933,15 +933,11 @@ fn cut_list<'a>(state: &'a State, t: Tokens) -> Option<Element<'a, Msg>> {
     ] {
         if undo.is_some() || redo.is_some() {
             items.push(
-                button(
-                    label(name)
-                        .size(11)
-                        .color(if enabled { t.muted } else { t.faint }),
-                )
-                .padding([2, 6])
-                .style(theme::ghost(t))
-                .on_press_maybe(enabled.then_some(msg))
-                .into(),
+                button(label(name).size(12))
+                    .padding([3, 8])
+                    .style(theme::action(t, false))
+                    .on_press_maybe(enabled.then_some(msg))
+                    .into(),
             );
         }
     }
@@ -1136,13 +1132,13 @@ fn controls<'a>(
         tool(icons::FAST_FORWARD, 18.0, Msg::Nudge(NUDGE_SECS), t),
         tool(icons::SKIP_FORWARD, 18.0, Msg::NextLine, t),
         space().width(12),
-        button(label("Cut start (I)").size(12))
-            .padding([4, 8])
-            .style(theme::flat(t, false))
+        button(label("Cut start (I)").size(13))
+            .padding([5, 10])
+            .style(theme::action(t, false))
             .on_press_maybe((!state.cuts_locked).then_some(Msg::CutStart)),
-        button(label("Cut end (O)").size(12))
-            .padding([4, 8])
-            .style(theme::flat(t, state.cut_in.is_some()))
+        button(label("Cut end (O)").size(13))
+            .padding([5, 10])
+            .style(theme::action(t, state.cut_in.is_some()))
             .on_press_maybe(state.cut_in.is_some().then_some(Msg::CutEnd)),
         space::horizontal(),
         volume_box(state, t),
@@ -1153,10 +1149,10 @@ fn controls<'a>(
     let mut tracks = row![].spacing(4).align_y(Alignment::Center);
     for (i, track) in state.tracks.iter().enumerate() {
         tracks = tracks.push(
-            button(label(track.label.as_str()).size(12))
-                .padding([2, 8])
+            button(label(track.label.as_str()).size(13))
+                .padding([4, 10])
                 .on_press(Msg::SelectTrack(i))
-                .style(theme::flat(t, i == state.active)),
+                .style(theme::action(t, i == state.active)),
         );
     }
     if state.tracks.is_empty() {
@@ -1165,15 +1161,15 @@ fn controls<'a>(
     tracks = tracks.push(
         button(
             row![
-                icons::icon(icons::REFRESH, 12.0, t.muted),
-                label("Refresh").size(12)
+                icons::icon(icons::REFRESH, 13.0, t.text),
+                label("Refresh").size(13)
             ]
-            .spacing(4)
+            .spacing(5)
             .align_y(Alignment::Center),
         )
-        .padding([2, 8])
+        .padding([4, 10])
         .on_press(Msg::ReloadTracks)
-        .style(theme::flat(t, false)),
+        .style(theme::action(t, false)),
     );
     let find_label = match (
         finding_chapters,
@@ -1186,20 +1182,20 @@ fn controls<'a>(
         (None, false, false) => "Find chapters again".to_string(),
     };
     tracks = tracks.push(
-        button(label(find_label).size(12))
-            .padding([2, 8])
+        button(label(find_label).size(13))
+            .padding([4, 10])
             .on_press_maybe(finding_chapters.is_none().then_some(Msg::FindChapters))
-            .style(theme::flat(t, false)),
+            .style(theme::action(t, false)),
     );
     let export_label = match exporting {
         Some(done) => format!("Exporting... {}", crate::jobs::percent_text(done)),
         None => "Export video".to_string(),
     };
     tracks = tracks.push(
-        button(label(export_label).size(12))
-            .padding([2, 8])
+        button(label(export_label).size(13))
+            .padding([4, 10])
             .on_press_maybe(exporting.is_none().then_some(Msg::ExportVideo))
-            .style(theme::flat(t, false)),
+            .style(theme::action(t, false)),
     );
     let chapter_title = chapter_at(&state.chapters, state.position)
         .map_or("", |i| state.chapters[i].title.as_str());
@@ -1222,7 +1218,7 @@ fn controls<'a>(
         .align_y(Alignment::Center),
     )
     .width(Length::Fill)
-    .padding([3, 10])
+    .padding([6, 10])
     .style(theme::strip(Tokens { surface: t.bg, ..t }));
 
     let mut col = column![].spacing(6);

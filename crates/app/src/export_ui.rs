@@ -694,8 +694,8 @@ pub fn view(state: &State, t: Tokens) -> Element<'_, Msg> {
     let header = row![
         text("Export").size(18).color(t.text),
         space::horizontal(),
-        button(icons::icon(icons::X, 14.0, t.muted))
-            .padding(6)
+        button(icons::icon(icons::X, 16.0, t.text))
+            .padding(8)
             .style(theme::ghost(t))
             .on_press(Msg::Close),
     ]

@@ -982,20 +982,20 @@ impl App {
         let finding_chapters = jobs::pending(&self.queue, &out::JobKind::Chapters { job: id });
         let name = self.job(id).map(Job::name).unwrap_or_default();
         let mut top = row![
-            button(icons::icon(icons::BACK, 16.0, t.text))
-                .padding(5)
-                .style(theme::flat(t, false))
+            button(icons::icon(icons::BACK, 18.0, t.text))
+                .padding([6, 10])
+                .style(theme::action(t, false))
                 .on_press(Message::Go(Page::Transcript(id))),
-            text(name).size(13).color(t.muted).width(Length::Fill),
+            text(name).size(13).color(t.text).width(Length::Fill),
         ]
-        .spacing(8)
-        .padding([2, 8])
+        .spacing(10)
+        .padding([6, 10])
         .align_y(Alignment::Center);
         if self.reviewable.contains(&id) {
             top = top.push(
-                button(text("Review").size(12))
-                    .padding([3, 10])
-                    .style(theme::flat(t, false))
+                button(text("Review").size(13))
+                    .padding([6, 12])
+                    .style(theme::action(t, false))
                     .on_press(Message::Go(Page::Review(id))),
             );
         }
@@ -2469,14 +2469,14 @@ impl App {
         };
 
         let open_saved = row![
-            text("Open a saved result:").size(12).color(t.muted),
-            button(text("Folder...").size(12))
-                .padding([4, 10])
-                .style(theme::ghost(t))
+            text("Open a saved result:").size(13).color(t.muted),
+            button(text("Folder...").size(13))
+                .padding([6, 12])
+                .style(theme::outline_btn(t))
                 .on_press(Message::OpenResult { folder: true }),
-            button(text("File...").size(12))
-                .padding([4, 10])
-                .style(theme::ghost(t))
+            button(text("File...").size(13))
+                .padding([6, 12])
+                .style(theme::outline_btn(t))
                 .on_press(Message::OpenResult { folder: false }),
         ]
         .spacing(6)
@@ -2596,8 +2596,8 @@ impl App {
                         }
                     ),
                     list,
-                    button(icons::icon(icons::X, 14.0, t.muted))
-                        .padding(6)
+                    button(icons::icon(icons::X, 16.0, t.text))
+                        .padding(7)
                         .style(theme::ghost(t))
                         .on_press(Message::DismissNotice),
                 ]
@@ -2697,7 +2697,7 @@ impl App {
             };
             head = head.push(
                 button(
-                    row![icons::icon(chevron, 14.0, t.muted), text("About").size(13)]
+                    row![icons::icon(chevron, 14.0, t.text), text("About").size(13)]
                         .spacing(6)
                         .align_y(Alignment::Center),
                 )
@@ -2711,8 +2711,8 @@ impl App {
         }
         if self.running != Some(id) {
             head = head.push(
-                button(icons::icon(icons::X, 15.0, t.muted))
-                    .padding(7)
+                button(icons::icon(icons::X, 16.0, t.text))
+                    .padding(8)
                     .style(theme::ghost(t))
                     .on_press(Message::Remove(id)),
             );
@@ -2748,10 +2748,14 @@ impl App {
                 let count = j.transcript.as_ref().map_or(0, |tr| tr.utterances.len());
                 body = body.push(
                     row![
-                        text(format!("{count} turns  -  {speakers} speaker(s)"))
-                            .size(13)
-                            .color(t.muted)
-                            .width(Length::Fill),
+                        text(format!(
+                            "{count} {}  -  {speakers} {}",
+                            if count == 1 { "turn" } else { "turns" },
+                            if speakers == 1 { "speaker" } else { "speakers" },
+                        ))
+                        .size(13)
+                        .color(t.muted)
+                        .width(Length::Fill),
                         button(
                             row![
                                 icons::icon(icons::FOLDER, 15.0, t.text),
@@ -3002,15 +3006,12 @@ impl App {
                     .font(semibold())
                     .color(t.accent),
                 button(
-                    row![
-                        icons::icon(icons::X, 12.0, t.muted),
-                        text("Cancel").size(12)
-                    ]
-                    .spacing(5)
-                    .align_y(Alignment::Center)
+                    row![icons::icon(icons::X, 13.0, t.text), text("Cancel").size(13)]
+                        .spacing(6)
+                        .align_y(Alignment::Center)
                 )
-                .padding([4, 9])
-                .style(theme::ghost(t))
+                .padding([6, 12])
+                .style(theme::outline_btn(t))
                 .on_press(Message::Cancel(j.id)),
             ]
             .spacing(10)
@@ -3507,7 +3508,7 @@ impl App {
                         .on_press(Message::ChooseOutput),
                     button(text("Use default").size(13))
                         .padding([7, 12])
-                        .style(theme::ghost(t))
+                        .style(theme::outline_btn(t))
                         .on_press_maybe(
                             self.settings
                                 .output_dir
@@ -3695,9 +3696,9 @@ impl App {
                 ]
                 .spacing(2)
                 .width(Length::Fill),
-                button(text("Remove").size(12))
-                    .padding([6, 10])
-                    .style(theme::ghost(t))
+                button(text("Remove").size(13))
+                    .padding([7, 12])
+                    .style(theme::outline_btn(t))
                     .on_press_maybe(ours.then_some(Message::RemoveFfmpeg)),
             ]
             .spacing(8)
@@ -3729,7 +3730,7 @@ impl App {
                     button(text("Choose ffmpeg...").size(13)).padding([7, 12]).style(theme::outline_btn(t)).on_press(Message::ChooseFfmpeg),
                     button(text("Search automatically").size(13))
                         .padding([7, 12])
-                        .style(theme::ghost(t))
+                        .style(theme::outline_btn(t))
                         .on_press_maybe(self.settings.ffmpeg_path.is_some().then_some(Message::ResetFfmpeg)),
                 ]
                 .spacing(8),

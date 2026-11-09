@@ -377,8 +377,9 @@ pub fn view(state: &State, t: Tokens, clock: f32) -> Element<'_, Msg> {
                     .size(13)
                     .color(t.muted)
                     .width(Length::Fill),
-                button(text("Remove").size(12))
-                    .style(theme::ghost(t))
+                button(text("Remove").size(13))
+                    .padding([6, 12])
+                    .style(theme::outline_btn(t))
                     .on_press(Msg::Remove(index)),
             ]
             .spacing(12)

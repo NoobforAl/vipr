@@ -841,14 +841,14 @@ pub fn view(state: &State, t: Tokens) -> Element<'_, Msg> {
 fn back_button<'a>(t: Tokens) -> Element<'a, Msg> {
     button(
         row![
-            icons::icon(icons::ARROW_LEFT, 15.0, t.muted),
+            icons::icon(icons::ARROW_LEFT, 16.0, t.text),
             text("Back").size(13)
         ]
         .spacing(6)
         .align_y(Alignment::Center),
     )
-    .padding([6, 10])
-    .style(theme::ghost(t))
+    .padding([6, 12])
+    .style(theme::outline_btn(t))
     .on_press(Msg::Back)
     .into()
 }
@@ -1004,14 +1004,14 @@ fn row_view<'a>(
     head = head.push(
         button(
             row![
-                icons::icon(icons::PLAY, 13.0, t.muted),
-                text("Play this moment").size(12)
+                icons::icon(icons::PLAY, 13.0, t.text),
+                text("Play this moment").size(13)
             ]
-            .spacing(5)
+            .spacing(6)
             .align_y(Alignment::Center),
         )
-        .padding([4, 8])
-        .style(theme::ghost(t))
+        .padding([5, 10])
+        .style(theme::outline_btn(t))
         .on_press(Msg::Play(id)),
     );
 
@@ -1109,9 +1109,9 @@ fn edit_view(editing: &Editing, t: Tokens) -> Element<'_, Msg> {
 }
 
 fn small_button<'a>(label: &'static str, msg: Msg, t: Tokens) -> Element<'a, Msg> {
-    button(text(label).size(12))
-        .padding([4, 8])
-        .style(theme::ghost(t))
+    button(text(label).size(13))
+        .padding([5, 10])
+        .style(theme::outline_btn(t))
         .on_press(msg)
         .into()
 }

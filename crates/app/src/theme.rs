@@ -288,10 +288,16 @@ pub fn outline_btn(t: Tokens) -> impl Fn(&Theme, button::Status) -> button::Styl
             button::Status::Disabled => (None, t.faint),
             _ => (None, t.text),
         };
+        // The edge is lighter than a panel hairline so the button reads as one at rest; a disabled one keeps a dim edge.
+        let edge = match status {
+            button::Status::Disabled => with_alpha(t.rule, 0.6),
+            button::Status::Hovered | button::Status::Pressed => t.faint,
+            _ => mix(t.rule, t.faint, 0.45),
+        };
         button::Style {
             background: bg,
             text_color: fg,
-            border: outline(t.rule, RADIUS_S),
+            border: outline(edge, RADIUS_S),
             ..Default::default()
         }
     }
@@ -305,7 +311,7 @@ pub fn ghost(t: Tokens) -> impl Fn(&Theme, button::Status) -> button::Style {
                 (Some(Background::Color(t.hover)), t.text)
             }
             button::Status::Disabled => (None, t.faint),
-            _ => (None, t.muted),
+            _ => (None, t.text),
         };
         button::Style {
             background: bg,
@@ -378,6 +384,40 @@ pub fn flat(t: Tokens, selected: bool) -> impl Fn(&Theme, button::Status) -> but
             border: Border {
                 radius: border::radius(2),
                 ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+}
+
+/// A labelled toolbar button that shows as a button at rest: a raised fill and a one pixel edge, so it is found
+/// without hovering. `selected` tints it with the accent, as `flat` does.
+pub fn action(t: Tokens, selected: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_, status| {
+        let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
+        let disabled = matches!(status, button::Status::Disabled);
+        let background = if selected {
+            with_alpha(t.accent_fill, if hovered { 0.75 } else { 0.55 })
+        } else if hovered {
+            mix(t.hover, t.text, 0.12)
+        } else if disabled {
+            Color::TRANSPARENT
+        } else {
+            t.hover
+        };
+        button::Style {
+            background: Some(Background::Color(background)),
+            text_color: if disabled { t.faint } else { t.text },
+            border: Border {
+                color: if disabled {
+                    with_alpha(t.rule, 0.6)
+                } else if selected {
+                    t.accent_fill
+                } else {
+                    mix(t.rule, t.faint, if hovered { 0.8 } else { 0.4 })
+                },
+                width: 1.0,
+                radius: border::radius(RADIUS_S),
             },
             ..Default::default()
         }
