@@ -10,6 +10,7 @@
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use crate::kbutton::button;
 use engine::diff::DiffKind;
 use engine::history::{Entry, Kind as Change, Undo};
 use engine::lang::clean_separators;
@@ -19,8 +20,7 @@ use iced::keyboard::{Key, Modifiers};
 use iced::widget::scrollable::{AbsoluteOffset, Direction, Scrollbar};
 use iced::widget::text::{Shaping, Wrapping};
 use iced::widget::{
-    Id, button, center, column, container, rich_text, row, scrollable, space, span, text,
-    text_input,
+    Id, center, column, container, rich_text, row, scrollable, space, span, text, text_input,
 };
 use iced::{Alignment, Element, Length, Task};
 

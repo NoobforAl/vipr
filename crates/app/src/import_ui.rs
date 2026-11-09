@@ -9,6 +9,7 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use crate::kbutton::button;
 use engine::fsio;
 use engine::lang::{self, LANGUAGES, Language};
 use engine::project::{
@@ -17,8 +18,7 @@ use engine::project::{
 use engine::subparse::{self, Decoded, Parsed};
 use iced::widget::text::Wrapping;
 use iced::widget::{
-    Column, button, column, combo_box, container, pick_list, row, scrollable, space, text,
-    text_editor,
+    Column, column, combo_box, container, pick_list, row, scrollable, space, text, text_editor,
 };
 use iced::{Alignment, Color, Element, Length, Task};
 

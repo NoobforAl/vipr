@@ -15,9 +15,10 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use crate::kbutton::button;
 use engine::history::{Entry, HistoryLog, Kind, Undo};
 use engine::workspace::{self, ResultRef, Workspace};
-use iced::widget::{button, column, container, pick_list, row, scrollable, text, text_input};
+use iced::widget::{column, container, pick_list, row, scrollable, text, text_input};
 use iced::{Alignment, Element, Length, Task};
 
 use crate::theme::{self, Tokens};

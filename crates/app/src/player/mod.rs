@@ -15,6 +15,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering::Acquire;
 use std::time::{Duration, Instant};
 
+use crate::kbutton::button;
 use engine::cuts::{self, Cut, CutsFile};
 use engine::history::{Entry, Kind as Change, Undo};
 use engine::marks::{Mark, MarkKind};
@@ -25,8 +26,8 @@ use iced::keyboard::key::Named;
 use iced::keyboard::{Key, Modifiers};
 use iced::widget::text::{self, Shaping, Wrapping};
 use iced::widget::{
-    button, center, column, container, row, scrollable, shader, slider, space, stack,
-    text as label, tooltip,
+    center, column, container, row, scrollable, shader, slider, space, stack, text as label,
+    tooltip,
 };
 use iced::{Alignment, Color, Element, Length, Subscription, Task};
 

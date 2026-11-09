@@ -10,6 +10,7 @@ mod fade;
 mod icons;
 mod import_ui;
 mod jobs;
+mod kbutton;
 mod marks_ui;
 mod out;
 mod pipeline;
@@ -26,6 +27,7 @@ use std::fmt;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+use crate::kbutton::button;
 use engine::download::{ModelStore, Status};
 use engine::lang::{LANGUAGES, clean_separators};
 use engine::project::ProjectPaths;
@@ -37,9 +39,8 @@ use gpu_detect::Detection;
 use iced::futures::channel::mpsc;
 use iced::futures::{SinkExt, Stream, StreamExt};
 use iced::widget::{
-    button, center, column, combo_box, container, mouse_area, opaque, pick_list, progress_bar,
-    responsive, row, scrollable, space, stack, svg, text, text_editor, text_input, toggler,
-    tooltip,
+    center, column, combo_box, container, mouse_area, opaque, pick_list, progress_bar, responsive,
+    row, scrollable, space, stack, svg, text, text_editor, text_input, toggler, tooltip,
 };
 use iced::{
     Alignment, Color, Element, Font, Length, Size, Subscription, Task, event, font, keyboard,
@@ -398,6 +399,9 @@ enum Message {
     CloseSettings,
     /// Closes whichever dialog is open.
     Escape,
+    /// Tab and Shift+Tab: move the keyboard focus.
+    FocusNext,
+    FocusPrevious,
     // queue
     AddFiles,
     /// A file dropped on the window: for the import dialog while it is open, else for the queue.
@@ -1276,6 +1280,8 @@ impl App {
                 profiles_ui::flush(&mut self.profiles);
                 Task::none()
             }
+            Message::FocusNext => iced::widget::operation::focus_next(),
+            Message::FocusPrevious => iced::widget::operation::focus_previous(),
             Message::Escape => {
                 if self.workspace.is_asking() {
                     self.update(Message::Workspace(workspace_ui::Msg::AnswerCancel))
@@ -2098,6 +2104,13 @@ impl App {
                     let key = latin_key(key, physical_key);
                     match key.as_ref() {
                         Key::Named(Named::Escape) => Some(Message::Escape),
+                        Key::Named(Named::Tab) if status == event::Status::Ignored => {
+                            Some(if modifiers.shift() {
+                                Message::FocusPrevious
+                            } else {
+                                Message::FocusNext
+                            })
+                        }
                         Key::Named(Named::F11) => Some(Message::ToggleFullscreen),
                         // Cmd on macOS, Ctrl elsewhere
                         Key::Character(",") if modifiers.command() => Some(Message::OpenSettings),
@@ -2122,27 +2135,34 @@ impl App {
 
     fn view(&self) -> Element<'_, Message> {
         let t = self.tokens;
+        // under a dialog the page's buttons are left out of the Tab order
+        let inert = self.settings_open
+            || import_ui::is_open(&self.import)
+            || export_ui::is_open(&self.export)
+            || self.workspace.is_asking();
         let shell: Element<'_, Message> = responsive(move |size: Size| {
-            let narrow = size.width < 760.0;
-            let page = match self.page {
-                Page::Home => self.home_page(narrow),
-                Page::Projects => self.ws_projects_page(t, narrow),
-                Page::Transcript(id) => self.transcript_page(id),
-                Page::Player(id) => self.player_page(id),
-                Page::Review(_) => review_ui::view(&self.review, t).map(Message::Review),
-            };
-            let content = page;
-            let divider = container(space::horizontal())
-                .width(Length::Fixed(1.0))
-                .height(Length::Fill)
-                .style(theme::divider(t));
-            // the player keeps the whole window, as a media player does; its back button leaves
-            let body: Element<'_, Message> = if narrow || matches!(self.page, Page::Player(_)) {
-                content
-            } else {
-                row![self.sidebar(), divider, content].into()
-            };
-            column![self.titlebar(narrow), body].into()
+            kbutton::while_inert(inert, || {
+                let narrow = size.width < 760.0;
+                let page = match self.page {
+                    Page::Home => self.home_page(narrow),
+                    Page::Projects => self.ws_projects_page(t, narrow),
+                    Page::Transcript(id) => self.transcript_page(id),
+                    Page::Player(id) => self.player_page(id),
+                    Page::Review(_) => review_ui::view(&self.review, t).map(Message::Review),
+                };
+                let content = page;
+                let divider = container(space::horizontal())
+                    .width(Length::Fixed(1.0))
+                    .height(Length::Fill)
+                    .style(theme::divider(t));
+                // the player keeps the whole window, as a media player does; its back button leaves
+                let body: Element<'_, Message> = if narrow || matches!(self.page, Page::Player(_)) {
+                    content
+                } else {
+                    row![self.sidebar(), divider, content].into()
+                };
+                column![self.titlebar(narrow), body].into()
+            })
         })
         .into();
 

@@ -9,6 +9,7 @@
 
 use std::path::{Path, PathBuf};
 
+use crate::kbutton::button;
 use engine::compare::MAX_REASON_CHARS;
 use engine::fsio;
 use engine::lang;
@@ -19,7 +20,7 @@ use engine::subtitles::{self, Cue};
 use iced::keyboard::key::Named;
 use iced::keyboard::{Key, Modifiers};
 use iced::widget::{
-    Column, Id, button, column, container, operation, row, scrollable, space, text, text_editor,
+    Column, Id, column, container, operation, row, scrollable, space, text, text_editor,
 };
 use iced::{Alignment, Color, Element, Length, Task};
 

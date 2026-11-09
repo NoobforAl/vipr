@@ -3,11 +3,10 @@
 
 use std::path::PathBuf;
 
+use crate::kbutton::button;
 use engine::cuts::{self, Cut, CutsFile};
 use engine::style::{Align, Place, SubtitleStyle};
-use iced::widget::{
-    Column, button, column, container, image, row, scrollable, slider, space, text,
-};
+use iced::widget::{Column, column, container, image, row, scrollable, slider, space, text};
 use iced::{Alignment, Element, Length, Task};
 
 use crate::export::{

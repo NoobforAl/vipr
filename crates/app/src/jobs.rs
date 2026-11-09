@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use crate::export::{ExportOptions, Frame, Kind, SeqInput, SubtitleFormat, SubtitleMode};
+use crate::kbutton::button;
 use engine::chapters::transcript_lines;
 use engine::compare::{MAX_REASON_CHARS, check_merged, needs_llm};
 use engine::cuts::CutsFile;
@@ -31,7 +32,7 @@ use engine::transcript::Transcript;
 use engine::translate::PromptStyle;
 use iced::futures::channel::mpsc;
 use iced::futures::{SinkExt, Stream, StreamExt};
-use iced::widget::{button, column, container, row, text};
+use iced::widget::{column, container, row, text};
 use iced::{Alignment, Element, Length, Task};
 use serde_json::Value;
 

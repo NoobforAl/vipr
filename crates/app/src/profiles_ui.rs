@@ -13,13 +13,12 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::kbutton::button;
 use engine::lang::clean_separators;
 use engine::profiles::{Profile, ProfileStore, format_glossary, parse_glossary};
 use engine::settings::Settings;
 use iced::widget::text_editor::{Action, Content, Edit};
-use iced::widget::{
-    button, column, container, pick_list, row, space, text, text_editor, text_input,
-};
+use iced::widget::{column, container, pick_list, row, space, text, text_editor, text_input};
 use iced::{Alignment, Background, Border, Element, Length, Task, Theme, border};
 
 use crate::icons;
