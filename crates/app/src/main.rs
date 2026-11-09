@@ -2420,6 +2420,42 @@ impl App {
         } else {
             "Start".to_string()
         };
+        let start_button: Element<'_, Message> = button(
+            row![
+                icons::icon(
+                    icons::PLAY,
+                    15.0,
+                    if can_start { t.on_accent } else { t.faint }
+                ),
+                text(start_label).size(14)
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+        )
+        .padding([9, 16])
+        .style(theme::primary(t))
+        .on_press_maybe(can_start.then_some(Message::StartAll))
+        .into();
+        // A greyed-out button says nothing about why, so say it on hover.
+        let why_not_start = if can_start || self.running.is_some() {
+            None
+        } else if waiting == 0 {
+            Some("Add a recording first, then press Start.")
+        } else {
+            Some("Transcribing is not ready yet. See the notice on this page.")
+        };
+        let start_button: Element<'_, Message> = match why_not_start {
+            Some(why) => tooltip(
+                start_button,
+                container(text(why).size(12).color(t.text))
+                    .padding([6, 10])
+                    .style(theme::toast(t)),
+                tooltip::Position::Bottom,
+            )
+            .gap(6)
+            .into(),
+            None => start_button,
+        };
         let actions = row![
             button(
                 row![
@@ -2432,21 +2468,7 @@ impl App {
             .padding([9, 14])
             .style(theme::outline_btn(t))
             .on_press(Message::AddFiles),
-            button(
-                row![
-                    icons::icon(
-                        icons::PLAY,
-                        15.0,
-                        if can_start { t.on_accent } else { t.faint }
-                    ),
-                    text(start_label).size(14)
-                ]
-                .spacing(8)
-                .align_y(Alignment::Center)
-            )
-            .padding([9, 16])
-            .style(theme::primary(t))
-            .on_press_maybe(can_start.then_some(Message::StartAll)),
+            start_button,
         ]
         .spacing(10);
 
@@ -3179,9 +3201,14 @@ impl App {
             column![
                 text(name).size(17).font(semibold()).color(t.text),
                 text(format!(
-                    "{}  -  {} turns  -  text {}",
+                    "{}  -  {} {}  -  text {}",
                     clock(tr.audio_seconds),
                     tr.utterances.len(),
+                    if tr.utterances.len() == 1 {
+                        "turn"
+                    } else {
+                        "turns"
+                    },
                     if tr.refined {
                         "cleaned up by AI"
                     } else {
