@@ -2,9 +2,10 @@
 //! there is a first figure (a model loading, say), a soft pulse moves through the bar so it doesn't look frozen. Once
 //! there is one, the pulse goes: next to a real figure it read as a second, wrong one.
 
-use iced::widget::{container, row, space};
+use iced::widget::space;
 use iced::{Element, Length};
 
+use crate::i18n::{container, row};
 use crate::theme::{self, Tokens};
 
 /// Share of the remaining distance covered per animation tick.

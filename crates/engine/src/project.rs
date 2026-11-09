@@ -53,6 +53,10 @@ impl ProjectPaths {
     pub fn transcript(&self) -> PathBuf {
         self.file("json")
     }
+    /// `<stem>.turns.json`: who speaks when, and each speaker's voice print (`diar::DiarResult`).
+    pub fn turns(&self) -> PathBuf {
+        self.file("turns.json")
+    }
     /// `<stem>.project.json`: [`ProjectMeta`].
     pub fn project(&self) -> PathBuf {
         self.file("project.json")

@@ -32,13 +32,14 @@ use engine::transcript::Transcript;
 use engine::translate::PromptStyle;
 use iced::futures::channel::mpsc;
 use iced::futures::{SinkExt, Stream, StreamExt};
-use iced::widget::{column, container, row, text};
+
 use iced::{Alignment, Element, Length, Task};
 use serde_json::Value;
 
+use crate::i18n::{column, container, row, text, tr, trn};
 use crate::icons;
 use crate::out::{JobKind, JobRef, Out, Page, TranslateSource};
-use crate::pipeline;
+use crate::pipeline::{self, LlmEngine};
 use crate::progress;
 use crate::theme::{self, Tokens};
 
@@ -120,8 +121,8 @@ pub enum Finished {
 pub struct JobContext {
     /// `None` when the job was removed while this run was waiting.
     pub job: Option<JobRef>,
-    /// The chosen LLM, when it is downloaded.
-    pub model: Option<PathBuf>,
+    /// The engine the AI work runs on: the downloaded local model or an OpenRouter one. `None` when neither.
+    pub model: Option<LlmEngine>,
     pub profile: Option<Profile>,
 }
 
@@ -179,8 +180,8 @@ pub fn busy(state: &State) -> bool {
 /// Starts a run taken from [`next`]. `main.rs` has checked that the worker slot is free.
 pub fn start(state: &mut State, kind: JobKind, context: JobContext) -> (Task<Msg>, Out) {
     let Some(job) = context.job else {
-        let notice = format!(
-            "{} was skipped: its recording is no longer in the list.",
+        let notice = tr!(
+            "{0} was skipped: its recording is no longer in the list.",
             label(&kind)
         );
         return (Task::done(Msg::Skipped), Out::Notice(notice));
@@ -188,7 +189,7 @@ pub fn start(state: &mut State, kind: JobKind, context: JobContext) -> (Task<Msg
     state.running = Some(Running {
         kind: kind.clone(),
         stem: job.paths.stem.clone(),
-        detail: "Starting".into(),
+        detail: tr!("Starting").into(),
         progress: 0.0,
         shown: 0.0,
         cancelling: false,
@@ -224,11 +225,11 @@ pub fn update(state: &mut State, msg: Msg) -> (Task<Msg>, Out) {
         }
         Msg::Event(RunEvent::Failed(error)) => {
             let what = state.running.take().map(|r| label(&r.kind));
-            let what = what.as_deref().unwrap_or("The run");
+            let what = what.as_deref().unwrap_or(tr!("The run"));
             if error == CANCELLED {
-                Out::Notice(format!("{what} was cancelled."))
+                Out::Notice(tr!("{what} was cancelled."))
             } else {
-                Out::Alert(format!("{what} failed: {error}"))
+                Out::Alert(tr!("{what} failed: {error}"))
             }
         }
         Msg::Skipped => Out::None,
@@ -236,7 +237,7 @@ pub fn update(state: &mut State, msg: Msg) -> (Task<Msg>, Out) {
         Msg::Cancel => {
             if let Some(r) = &mut state.running {
                 r.cancelling = true;
-                r.detail = "Stopping".into();
+                r.detail = tr!("Stopping").into();
                 pipeline::request_cancel();
             }
             Out::None
@@ -260,17 +261,17 @@ fn finished_out(finished: Finished) -> (Task<Msg>, Out) {
         } => {
             let record = Entry::new(Change::Translated, language_name(&target))
                 .metric("cues", translated as f64);
-            let mut notice = format!(
-                "Translated {translated} lines to {}.",
+            let mut notice = tr!(
+                "Translated {translated} lines to {0}.",
                 language_name(&target)
             );
             if untranslated > 0 {
-                notice.push_str(&format!(
+                notice.push_str(&tr!(
                     " {untranslated} could not be translated and stay in the original language."
                 ));
             }
             if flagged > 0 {
-                notice.push_str(&format!(" {flagged} are worth checking."));
+                notice.push_str(&tr!(" {flagged} are worth checking."));
             }
             (
                 Task::done(Msg::Tell(notice)),
@@ -282,7 +283,7 @@ fn finished_out(finished: Finished) -> (Task<Msg>, Out) {
             if not_judged == 0 {
                 return (Task::none(), open);
             }
-            let notice = format!(
+            let notice = tr!(
                 "No AI model is available, so {not_judged} rows have no AI pick. Choose them yourself."
             );
             (Task::done(Msg::Tell(notice)), open)
@@ -302,12 +303,13 @@ fn finished_out(finished: Finished) -> (Task<Msg>, Out) {
             let record = Entry::new(Change::Exported, name.clone())
                 .metric("bytes", bytes as f64)
                 .metric("elapsed_seconds", millis as f64 / 1000.0);
-            let mut notice = format!("Saved {name}");
+            let mut notice = tr!("Saved {name}");
             if cuts > 0 {
-                notice.push_str(&format!(
-                    ". {cuts} cut {} left out, {} shorter.",
-                    if cuts == 1 { "part" } else { "parts" },
-                    engine::transcript::clock(cut_seconds as f64)
+                notice.push_str(&trn!(
+                    cuts,
+                    ". {n} cut part left out, {shorter} shorter.",
+                    ". {n} cut parts left out, {shorter} shorter.",
+                    shorter = engine::transcript::clock(cut_seconds as f64)
                 ));
             }
             (Task::done(Msg::Tell(notice)), Out::Record(job, record))
@@ -324,12 +326,14 @@ fn finished_out(finished: Finished) -> (Task<Msg>, Out) {
 
 fn chapters_notice(count: usize, failed_windows: usize) -> String {
     let mut notice = if count == 1 {
-        "Found one topic in this recording.".to_string()
+        tr!("Found one topic in this recording.").to_string()
     } else {
-        format!("Found {count} chapters.")
+        trn!(count, "Found {n} chapter.", "Found {n} chapters.")
     };
     if failed_windows > 0 {
-        notice.push_str(" Part of the recording could not be read, so a topic may be missing.");
+        notice.push_str(tr!(
+            " Part of the recording could not be read, so a topic may be missing."
+        ));
     }
     notice
 }
@@ -340,7 +344,7 @@ pub fn percent_text(fraction: f32) -> String {
     if percent < 1.0 {
         String::new()
     } else {
-        format!("{percent:.0}%")
+        tr!("{percent:.0}%")
     }
 }
 
@@ -348,7 +352,7 @@ pub fn percent_text(fraction: f32) -> String {
 pub fn view(state: &State, t: Tokens, clock: f32) -> Element<'_, Msg> {
     let mut list = column![].spacing(8);
     if let Some(r) = &state.running {
-        let mut cancel = button(text("Cancel").size(12)).style(theme::outline_btn(t));
+        let mut cancel = button(text(tr!("Cancel")).size(12)).style(theme::outline_btn(t));
         if !r.cancelling {
             cancel = cancel.on_press(Msg::Cancel);
         }
@@ -356,7 +360,7 @@ pub fn view(state: &State, t: Tokens, clock: f32) -> Element<'_, Msg> {
         list = list
             .push(
                 row![
-                    icons::spinner(icons::spin_angle(clock), 18.0, t.accent),
+                    icons::spinner(clock, 18.0, t.accent),
                     column![
                         text(title).size(13).color(t.text),
                         text(r.detail.as_str()).size(12).color(t.muted),
@@ -374,11 +378,11 @@ pub fn view(state: &State, t: Tokens, clock: f32) -> Element<'_, Msg> {
     for (index, kind) in state.queue.iter().enumerate() {
         list = list.push(
             row![
-                text(clean_separators(&format!("Waiting: {}", label(kind))))
+                text(clean_separators(&tr!("Waiting: {0}", label(kind))))
                     .size(13)
                     .color(t.muted)
                     .width(Length::Fill),
-                button(text("Remove").size(13))
+                button(text(tr!("Remove")).size(13))
                     .padding([6, 12])
                     .style(theme::outline_btn(t))
                     .on_press(Msg::Remove(index)),
@@ -403,11 +407,11 @@ pub fn language_name(code: &str) -> String {
 
 fn label(kind: &JobKind) -> String {
     match kind {
-        JobKind::Translate { target, .. } => format!("Translation to {}", language_name(target)),
-        JobKind::Compare { .. } => "Subtitle compare".to_string(),
-        JobKind::Chapters { .. } => "Finding chapters".to_string(),
-        JobKind::Export { .. } => "Exporting video".to_string(),
-        JobKind::ExportSequence { name, .. } => format!("Exporting {}", clean_separators(name)),
+        JobKind::Translate { target, .. } => tr!("Translation to {0}", language_name(target)),
+        JobKind::Compare { .. } => tr!("Subtitle compare").to_string(),
+        JobKind::Chapters { .. } => tr!("Finding chapters").to_string(),
+        JobKind::Export { .. } => tr!("Exporting video").to_string(),
+        JobKind::ExportSequence { name, .. } => tr!("Exporting {0}", clean_separators(name)),
     }
 }
 
@@ -417,7 +421,7 @@ fn label(kind: &JobKind) -> String {
 struct Run {
     kind: JobKind,
     job: JobRef,
-    model: Option<PathBuf>,
+    model: Option<LlmEngine>,
     profile: Option<Profile>,
 }
 
@@ -436,7 +440,7 @@ fn run_stream(run: Run) -> impl Stream<Item = RunEvent> {
             let last = match result {
                 Ok(Ok(finished)) => RunEvent::Finished(finished),
                 Ok(Err(error)) => RunEvent::Failed(error),
-                Err(_) => RunEvent::Failed("an internal error stopped it.".into()),
+                Err(_) => RunEvent::Failed(tr!("an internal error stopped it.").into()),
             };
             let _ = tx.unbounded_send(last);
         });
@@ -471,7 +475,7 @@ fn check_name(name: &str) -> Result<(), String> {
     if usable {
         Ok(())
     } else {
-        Err(format!("\"{name}\" cannot be used in a file name."))
+        Err(tr!("\"{name}\" cannot be used in a file name."))
     }
 }
 
@@ -490,7 +494,7 @@ fn model_id(model: &Path, registry: Option<&Registry>) -> Result<String, String>
     if entry.is_some_and(|m| !m.has_role(Role::Llm))
         || TRANSLATE_ONLY_FILES.iter().any(|n| lower.contains(n))
     {
-        return Err(format!(
+        return Err(tr!(
             "\"{file}\" is made only for translation, so it can't do this. Choose a general AI model \
              in Settings."
         ));
@@ -516,7 +520,7 @@ fn translate_model(
         None => Some(PromptStyle::Chat),
     };
     let refused = || {
-        format!(
+        tr!(
             "\"{file}\" is made only for translation and needs a prompt format of its own, which ViPr \
              doesn't have yet. Choose another translation model in Settings."
         )
@@ -533,38 +537,49 @@ fn translate_model(
     }
 }
 
-/// Starts `llm-worker --mode <mode>` and turns its progress into events.
+/// The name a result file records for the model that made it: the registry id for a local model, or
+/// `openrouter:<id>`. Errors when a local model can't do this work.
+fn engine_name(engine: &LlmEngine, registry: Option<&Registry>) -> Result<String, String> {
+    match engine {
+        LlmEngine::Local(path) => model_id(path, registry),
+        LlmEngine::OpenRouter { model, .. } => Ok(format!("openrouter:{model}")),
+    }
+}
+
+/// Starts `llm-worker --mode <mode>` on `engine` and turns its progress into events.
 fn call_worker(
     mode: &str,
     exe: &Path,
-    model: &Path,
+    engine: &LlmEngine,
     files: (&Path, &Path),
     extra: Vec<String>,
     log: &Path,
     emit: &mut dyn FnMut(RunEvent),
 ) -> Result<(), String> {
     let (input, out) = files;
-    let mut args = vec![
-        "--mode".to_string(),
-        mode.to_string(),
-        "--model".to_string(),
-        pipeline::s(model),
+    let (engine_args, env) = engine.worker_setup()?;
+    let mut args = vec!["--mode".to_string(), mode.to_string()];
+    args.extend(engine_args);
+    args.extend([
         "--input".to_string(),
         pipeline::s(input),
         "--out".to_string(),
         pipeline::s(out),
-    ];
+    ]);
     args.extend(extra);
-    emit(RunEvent::Detail("Loading the AI model".into()));
-    pipeline::run_worker(exe, &args, log, &mut |v: &Value| match v
+    emit(RunEvent::Detail(engine.loading_text()));
+    let done = pipeline::run_worker_with_env(exe, &args, &env, log, &mut |v: &Value| match v
         .get("event")
         .and_then(Value::as_str)
     {
-        Some("model_loaded") => emit(RunEvent::Detail("Working through the lines".into())),
+        Some("model_loaded") => emit(RunEvent::Detail(tr!("Working through the lines").into())),
         Some("progress") => emit(RunEvent::Progress(pipeline::pct_of(v))),
         _ => {}
-    })
-    .map(|_| ())
+    })?;
+    if let Some(spend) = pipeline::remote_spend(&done) {
+        emit(RunEvent::Detail(tr!("Used {spend}")));
+    }
+    Ok(())
 }
 
 fn glossary_args(glossary: Option<&Path>) -> Vec<String> {
@@ -574,7 +589,7 @@ fn glossary_args(glossary: Option<&Path>) -> Vec<String> {
 }
 
 fn load_error(what: &str, e: engine::Error) -> String {
-    format!("could not read {what} ({e}).")
+    tr!("could not read {what} ({e}).")
 }
 
 /// `cues` as they fall on the media's timeline. Import files keep their own times.
@@ -589,13 +604,14 @@ fn shifted(cues: Vec<TimedText>, offset: f64) -> Vec<TimedText> {
 }
 
 fn own_cues(paths: &ProjectPaths) -> Result<(Vec<TimedText>, String), String> {
-    let t = Transcript::load(&paths.transcript()).map_err(|e| load_error("the transcript", e))?;
+    let t =
+        Transcript::load(&paths.transcript()).map_err(|e| load_error(tr!("the transcript"), e))?;
     Ok((pipeline::transcript_cues(&t), t.language))
 }
 
 fn import_file(paths: &ProjectPaths, slug: &str) -> Result<ImportFile, String> {
     check_name(slug)?;
-    fsio::load_json(&paths.import(slug)).map_err(|e| load_error("the imported subtitles", e))
+    fsio::load_json(&paths.import(slug)).map_err(|e| load_error(tr!("the imported subtitles"), e))
 }
 
 // ------------------------------------------------------------------------- export
@@ -607,14 +623,15 @@ fn export(
     emit: &mut dyn FnMut(RunEvent),
 ) -> Result<Finished, String> {
     let paths = &run.job.paths;
-    let t = Transcript::load(&paths.transcript()).map_err(|e| load_error("the transcript", e))?;
+    let t =
+        Transcript::load(&paths.transcript()).map_err(|e| load_error(tr!("the transcript"), e))?;
     let translation: Option<TranslationFile> = match &options.lang {
         None => None,
         Some(code) => {
             check_name(code)?;
             Some(
                 fsio::load_json(&paths.translation(code))
-                    .map_err(|e| load_error("the translation", e))?,
+                    .map_err(|e| load_error(tr!("the translation"), e))?,
             )
         }
     };
@@ -622,7 +639,8 @@ fn export(
     // a damaged cuts file would cut the wrong parts, so it stops the export instead of being ignored
     let cuts_path = paths.cuts();
     let cuts = if options.apply_cuts && cuts_path.is_file() {
-        let file: CutsFile = fsio::load_json(&cuts_path).map_err(|e| load_error("the cuts", e))?;
+        let file: CutsFile =
+            fsio::load_json(&cuts_path).map_err(|e| load_error(tr!("the cuts"), e))?;
         engine::cuts::normalize(&file.cuts, t.audio_seconds)
     } else {
         Vec::new()
@@ -643,16 +661,18 @@ fn export(
             &options.style,
         );
         fsio::write_atomic(out, text.as_bytes())
-            .map_err(|e| format!("cannot write {} ({e})", out.display()))?;
+            .map_err(|e| tr!("cannot write {0} ({e})", out.display()))?;
         return Ok(finished(&cuts));
     }
 
-    let ffmpeg = engine::audio::find_ffmpeg()
-        .ok_or("exporting video or sound needs ffmpeg. Get it in Settings first.")?;
+    let ffmpeg = engine::audio::find_ffmpeg().ok_or(tr!(
+        "exporting video or sound needs ffmpeg. Get it in Settings first."
+    ))?;
     if !run.job.media.is_file() {
-        return Err(
-            "the recording is not where it was. Open the player once to find it again.".into(),
-        );
+        return Err(tr!(
+            "the recording is not where it was. Open the player once to find it again."
+        )
+        .into());
     }
     // drawn subtitles go on before the cuts, a track is a separate file and moves with them
     // drawn subtitles go on before the cuts; a track is a separate file and moves with them
@@ -673,8 +693,8 @@ fn export(
         )
     });
     emit(RunEvent::Detail(match options.kind {
-        Kind::Audio => "Saving the sound".to_string(),
-        _ => format!("Making the {} video", options.container.label()),
+        Kind::Audio => tr!("Saving the sound").to_string(),
+        _ => tr!("Making the {0} video", options.container.label()),
     }));
     pipeline::run_export(
         &ffmpeg,
@@ -708,26 +728,26 @@ fn export_sequence(
 ) -> Result<Finished, String> {
     let started = Instant::now();
     let Some(first) = items.first() else {
-        return Err("the combination has no recordings.".into());
+        return Err(tr!("the combination has no recordings.").into());
     };
     let ffmpeg = engine::audio::find_ffmpeg();
     if options.kind != Kind::Subtitles && ffmpeg.is_none() {
-        return Err("exporting video or sound needs ffmpeg. Get it in Settings first.".into());
+        return Err(tr!("exporting video or sound needs ffmpeg. Get it in Settings first.").into());
     }
-    emit(RunEvent::Detail("Reading the recordings".into()));
+    emit(RunEvent::Detail(tr!("Reading the recordings").into()));
     let mut parts: Vec<SeqPart> = Vec::with_capacity(items.len());
     for item in items {
         let paths = &item.paths;
-        let what = |thing: &str| format!("{thing} of {}", paths.stem);
+        let what = |thing: &str| tr!("{thing} of {0}", paths.stem);
         let t = Transcript::load(&paths.transcript())
-            .map_err(|e| load_error(&what("the transcript"), e))?;
+            .map_err(|e| load_error(&what(tr!("the transcript")), e))?;
         // a recording without this translation shows its own words
         let translation: Option<TranslationFile> = match &options.lang {
             Some(code) if paths.translation(code).is_file() => {
                 check_name(code)?;
                 Some(
                     fsio::load_json(&paths.translation(code))
-                        .map_err(|e| load_error(&what("the translation"), e))?,
+                        .map_err(|e| load_error(&what(tr!("the translation")), e))?,
                 )
             }
             _ => None,
@@ -736,14 +756,14 @@ fn export_sequence(
         let cuts_path = paths.cuts();
         let cuts = if options.apply_cuts && cuts_path.is_file() {
             let file: CutsFile =
-                fsio::load_json(&cuts_path).map_err(|e| load_error(&what("the cuts"), e))?;
+                fsio::load_json(&cuts_path).map_err(|e| load_error(&what(tr!("the cuts")), e))?;
             engine::cuts::normalize(&file.cuts, t.audio_seconds)
         } else {
             Vec::new()
         };
         if options.kind != Kind::Subtitles && !item.media.is_file() {
-            return Err(format!(
-                "the recording of {} is not where it was. Find it on Home first.",
+            return Err(tr!(
+                "the recording of {0} is not where it was. Find it on Home first.",
                 paths.stem
             ));
         }
@@ -768,8 +788,8 @@ fn export_sequence(
     if options.kind == Kind::Video
         && let Some(p) = parts.iter().find(|p| !p.probe.has_video)
     {
-        return Err(format!(
-            "{} has no picture, so it can't be joined into a video. Export the sound instead.",
+        return Err(tr!(
+            "{0} has no picture, so it can't be joined into a video. Export the sound instead.",
             p.input
                 .media
                 .file_name()
@@ -810,7 +830,7 @@ fn export_sequence(
     if options.kind == Kind::Subtitles {
         let text = pipeline::subtitle_text(&cues, &lang, options.subtitle_format, &options.style);
         fsio::write_atomic(out, text.as_bytes())
-            .map_err(|e| format!("cannot write {} ({e})", out.display()))?;
+            .map_err(|e| tr!("cannot write {0} ({e})", out.display()))?;
         return Ok(finished(started));
     }
 
@@ -830,9 +850,9 @@ fn export_sequence(
     let frame = Frame::for_export((w, h, p0.fps), options.resolution);
     let inputs: Vec<SeqInput> = parts.into_iter().map(|p| p.input).collect();
     emit(RunEvent::Detail(match options.kind {
-        Kind::Audio => format!("Joining the sound of {} recordings", inputs.len()),
-        _ => format!(
-            "Joining {} recordings into one {} video",
+        Kind::Audio => tr!("Joining the sound of {0} recordings", inputs.len()),
+        _ => tr!(
+            "Joining {0} recordings into one {1} video",
             inputs.len(),
             options.container.label()
         ),
@@ -856,20 +876,21 @@ fn export_sequence(
 /// A frame of the recording with its subtitles drawn as `options` say, for the export dialog: PNG bytes, and the moment
 /// it shows. Touches the disk and runs ffmpeg, so call it off the UI thread.
 pub fn export_preview(job: &JobRef, options: &ExportOptions) -> Result<(Vec<u8>, f64), String> {
-    let ffmpeg =
-        engine::audio::find_ffmpeg().ok_or("a preview needs ffmpeg. Get it in Settings first.")?;
+    let ffmpeg = engine::audio::find_ffmpeg()
+        .ok_or(tr!("a preview needs ffmpeg. Get it in Settings first."))?;
     if !job.media.is_file() {
-        return Err("the recording is not where it was.".into());
+        return Err(tr!("the recording is not where it was.").into());
     }
     let paths = &job.paths;
-    let t = Transcript::load(&paths.transcript()).map_err(|e| load_error("the transcript", e))?;
+    let t =
+        Transcript::load(&paths.transcript()).map_err(|e| load_error(tr!("the transcript"), e))?;
     let translation: Option<TranslationFile> = match &options.lang {
         None => None,
         Some(code) => {
             check_name(code)?;
             Some(
                 fsio::load_json(&paths.translation(code))
-                    .map_err(|e| load_error("the translation", e))?,
+                    .map_err(|e| load_error(tr!("the translation"), e))?,
             )
         }
     };
@@ -878,7 +899,7 @@ pub fn export_preview(job: &JobRef, options: &ExportOptions) -> Result<(Vec<u8>,
     let cue = cues
         .get(cues.len() / 3)
         .or(cues.first())
-        .ok_or("there are no subtitles to preview.")?;
+        .ok_or(tr!("there are no subtitles to preview."))?;
     let at = cue.start + ((cue.end - cue.start) / 2.0).min(1.0);
     let ass = pipeline::subtitle_text(&cues, &lang, SubtitleFormat::Ass, &options.style);
     let png = pipeline::preview_frame(&ffmpeg, &job.media, &ass, at)?;
@@ -890,17 +911,19 @@ pub fn export_preview(job: &JobRef, options: &ExportOptions) -> Result<(Vec<u8>,
 fn chapters(run: &Run, emit: &mut dyn FnMut(RunEvent)) -> Result<Finished, String> {
     let model = run
         .model
-        .as_deref()
-        .ok_or("no AI model is downloaded. Get one in Settings first.")?;
-    let exe = pipeline::find_worker("llm-worker")
-        .ok_or("the AI engine (llm-worker) was not found next to the app.")?;
-    let model_name = model_id(model, Registry::load_default(None).ok().as_ref())?;
+        .as_ref()
+        .ok_or(tr!("no AI model is downloaded. Get one in Settings first."))?;
+    let exe = pipeline::find_worker("llm-worker").ok_or(tr!(
+        "the AI engine (llm-worker) was not found next to the app."
+    ))?;
+    let model_name = engine_name(model, Registry::load_default(None).ok().as_ref())?;
 
     let paths = &run.job.paths;
-    let t = Transcript::load(&paths.transcript()).map_err(|e| load_error("the transcript", e))?;
+    let t =
+        Transcript::load(&paths.transcript()).map_err(|e| load_error(tr!("the transcript"), e))?;
     let lines = transcript_lines(&t);
     if lines.is_empty() {
-        return Err("there are no lines to work from.".into());
+        return Err(tr!("there are no lines to work from.").into());
     }
     let input = ChaptersInput {
         version: VERSION,
@@ -923,7 +946,7 @@ fn chapters(run: &Run, emit: &mut dyn FnMut(RunEvent)) -> Result<Finished, Strin
     let _ = std::fs::remove_file(&input_path);
     finished?;
     let output: ChaptersOutput =
-        fsio::load_json(&out_path).map_err(|e| load_error("the chapters", e))?;
+        fsio::load_json(&out_path).map_err(|e| load_error(tr!("the chapters"), e))?;
     let _ = std::fs::remove_file(&out_path);
     let file = ChaptersFile {
         version: VERSION,
@@ -949,11 +972,18 @@ fn translate(
     check_name(target)?;
     let model = run
         .model
-        .as_deref()
-        .ok_or("no AI model is downloaded. Get one in Settings first.")?;
-    let exe = pipeline::find_worker("llm-worker")
-        .ok_or("the AI engine (llm-worker) was not found next to the app.")?;
-    let (model_name, style) = translate_model(model, Registry::load_default(None).ok().as_ref())?;
+        .as_ref()
+        .ok_or(tr!("no AI model is downloaded. Get one in Settings first."))?;
+    let exe = pipeline::find_worker("llm-worker").ok_or(tr!(
+        "the AI engine (llm-worker) was not found next to the app."
+    ))?;
+    let (model_name, style) = match model {
+        LlmEngine::Local(path) => {
+            translate_model(path, Registry::load_default(None).ok().as_ref())?
+        }
+        // a cloud model follows instructions in the ordinary chat format
+        LlmEngine::OpenRouter { model, .. } => (format!("openrouter:{model}"), PromptStyle::Chat),
+    };
 
     let paths = &run.job.paths;
     let (cues, source_lang) = match source {
@@ -964,7 +994,7 @@ fn translate(
         }
     };
     if cues.is_empty() {
-        return Err("there are no lines to translate.".into());
+        return Err(tr!("there are no lines to translate.").into());
     }
 
     let input_path = paths
@@ -1004,9 +1034,9 @@ fn translate(
         emit,
     )?;
     let output: TranslateOutput =
-        fsio::load_json(&out_path).map_err(|e| load_error("the translation", e))?;
+        fsio::load_json(&out_path).map_err(|e| load_error(tr!("the translation"), e))?;
 
-    emit(RunEvent::Detail("Writing the translated files".into()));
+    emit(RunEvent::Detail(tr!("Writing the translated files").into()));
     let file_path = paths.translation(target);
     let previous: Option<TranslationFile> = fsio::load_json(&file_path).ok();
     let file = translation_file(
@@ -1099,7 +1129,7 @@ fn side_cues(paths: &ProjectPaths, side: &CompareSource) -> Result<(Vec<TimedTex
         CompareSource::Translation { lang } => {
             check_name(lang)?;
             let file: TranslationFile = fsio::load_json(&paths.translation(lang))
-                .map_err(|e| load_error("the translation", e))?;
+                .map_err(|e| load_error(tr!("the translation"), e))?;
             // an untranslated cue holds the source language, so this side has no text for it, and an
             // empty one has its text on a neighbour
             let cues = file
@@ -1134,9 +1164,9 @@ fn compare(
     let (a_cues, _) = side_cues(paths, a)?;
     let (b_cues, b_offset) = side_cues(paths, b)?;
     if a_cues.is_empty() && b_cues.is_empty() {
-        return Err("both sides are empty.".into());
+        return Err(tr!("both sides are empty.").into());
     }
-    emit(RunEvent::Detail("Lining up the subtitles".into()));
+    emit(RunEvent::Detail(tr!("Lining up the subtitles").into()));
     let shift = best_offset(&a_cues, &b_cues);
     let mut rows = align(&a_cues, &b_cues, shift);
 
@@ -1144,13 +1174,10 @@ fn compare(
     let mut model_name = String::new();
     let mut not_judged = 0;
     if !asks.is_empty() {
-        let llm = run
-            .model
-            .as_deref()
-            .zip(pipeline::find_worker("llm-worker"));
+        let llm = run.model.as_ref().zip(pipeline::find_worker("llm-worker"));
         match llm {
             Some((model, exe)) => {
-                model_name = model_id(model, Registry::load_default(None).ok().as_ref())?;
+                model_name = engine_name(model, Registry::load_default(None).ok().as_ref())?;
                 let output = judge(run, slug, asks, model, &exe, emit)?;
                 apply_picks(&mut rows, &output.rows);
             }
@@ -1196,7 +1223,7 @@ fn judge(
     run: &Run,
     slug: &str,
     rows: Vec<CompareInRow>,
-    model: &Path,
+    model: &LlmEngine,
     exe: &Path,
     emit: &mut dyn FnMut(RunEvent),
 ) -> Result<CompareOutput, String> {
@@ -1227,7 +1254,7 @@ fn judge(
         &paths.dir.join("llm-compare.log"),
         emit,
     )?;
-    let output = fsio::load_json(&out_path).map_err(|e| load_error("the AI's picks", e))?;
+    let output = fsio::load_json(&out_path).map_err(|e| load_error(tr!("the AI's picks"), e))?;
     let _ = std::fs::remove_file(&input_path);
     let _ = std::fs::remove_file(&out_path);
     Ok(output)
@@ -1293,8 +1320,8 @@ fn keep_user_picks(rows: &mut [CompareRow], previous: &[CompareRow]) {
 pub fn load_result(path: &Path) -> Result<LoadedResult, String> {
     let paths = find_result(path)?;
     let transcript = Transcript::load(&paths.transcript()).map_err(|_| {
-        format!(
-            "\"{}\" is not a ViPr result, or it is damaged.",
+        tr!(
+            "\"{0}\" is not a ViPr result, or it is damaged.",
             paths.transcript().display()
         )
     })?;
@@ -1324,9 +1351,7 @@ fn find_result(path: &Path) -> Result<ProjectPaths, String> {
     let stem = name
         .strip_suffix(".project.json")
         .or_else(|| name.strip_suffix(".json"))
-        .ok_or_else(|| {
-            format!("\"{name}\" is not a ViPr result. Choose its folder or .json file.")
-        })?;
+        .ok_or_else(|| tr!("\"{name}\" is not a ViPr result. Choose its folder or .json file."))?;
     let dir = path.parent().unwrap_or_else(|| Path::new("."));
     Ok(ProjectPaths::new(dir, stem))
 }
@@ -1339,7 +1364,7 @@ fn result_in_folder(dir: &Path) -> Result<ProjectPaths, String> {
             return Ok(paths);
         }
     }
-    let listing = std::fs::read_dir(dir).map_err(|e| format!("cannot read that folder ({e})."))?;
+    let listing = std::fs::read_dir(dir).map_err(|e| tr!("cannot read that folder ({e})."))?;
     let mut found: Vec<ProjectPaths> = listing
         .filter_map(|entry| {
             let name = entry.ok()?.file_name().to_string_lossy().into_owned();
@@ -1349,10 +1374,10 @@ fn result_in_folder(dir: &Path) -> Result<ProjectPaths, String> {
         })
         .collect();
     match found.len() {
-        0 => Err(format!("\"{}\" holds no ViPr result.", dir.display())),
+        0 => Err(tr!("\"{0}\" holds no ViPr result.", dir.display())),
         1 => Ok(found.remove(0)),
-        _ => Err(format!(
-            "\"{}\" holds several results. Choose one of their .json files.",
+        _ => Err(tr!(
+            "\"{0}\" holds several results. Choose one of their .json files.",
             dir.display()
         )),
     }

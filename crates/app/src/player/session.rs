@@ -12,6 +12,7 @@ use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
+use crate::i18n::tr;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, OutputCallbackInfo, SampleFormat, SizedSample};
 use rtrb::{Consumer, Producer, RingBuffer};
@@ -679,7 +680,9 @@ fn is_fatal(kind: cpal::ErrorKind) -> bool {
 
 fn open_audio(shared: &Arc<Shared>) -> Result<AudioOut, String> {
     let host = cpal::default_host();
-    let device = host.default_output_device().ok_or("no output device")?;
+    let device = host
+        .default_output_device()
+        .ok_or(tr!("no output device"))?;
     let supported = device.default_output_config().map_err(|e| e.to_string())?;
     let format = supported.sample_format();
     let config = supported.config();
@@ -703,7 +706,7 @@ fn open_audio(shared: &Arc<Shared>) -> Result<AudioOut, String> {
         SampleFormat::I16 => build_stream::<i16>(&device, config, cb),
         SampleFormat::I24 => build_stream::<cpal::I24>(&device, config, cb),
         SampleFormat::I32 => build_stream::<i32>(&device, config, cb),
-        other => return Err(format!("unhandled device format {other:?}")),
+        other => return Err(tr!("unhandled device format {other:?}")),
     }
     .map_err(|e| e.to_string())?;
     Ok(AudioOut {

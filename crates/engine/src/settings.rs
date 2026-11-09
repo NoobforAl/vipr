@@ -34,6 +34,49 @@ pub struct Settings {
     /// The text style last used for an export.
     #[serde(default)]
     pub subtitle_style: crate::style::SubtitleStyle,
+    /// OpenRouter model id per AI job. A job not listed here runs on the local model. The key itself is never
+    /// here: it lives in the system's credential store.
+    #[serde(default)]
+    pub remote_models: BTreeMap<AiTask, String>,
+    /// Which version of the OpenRouter warning the user accepted (`openrouter::WARNING_VERSION`). `None` = never.
+    #[serde(default)]
+    pub openrouter_accepted: Option<u32>,
+    /// Ask OpenRouter to send prompts only to providers that neither store nor train on them.
+    #[serde(default = "yes")]
+    pub openrouter_no_training: bool,
+    /// Interface language code (`"fa"`, `"de"`, ...). `None` = the system's language.
+    #[serde(default)]
+    pub ui_language: Option<String>,
+}
+
+/// The AI jobs, each of which can run on the local model or on an OpenRouter model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum AiTask {
+    /// Fixing misheard words and punctuation after transcribing.
+    Cleanup,
+    Translate,
+    /// Picking the better of two subtitle tracks.
+    Compare,
+    Chapters,
+}
+
+impl AiTask {
+    pub const ALL: [AiTask; 4] = [
+        AiTask::Cleanup,
+        AiTask::Translate,
+        AiTask::Compare,
+        AiTask::Chapters,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            AiTask::Cleanup => "Text cleanup",
+            AiTask::Translate => "Translation",
+            AiTask::Compare => "Comparing subtitles",
+            AiTask::Chapters => "Chapters",
+        }
+    }
 }
 
 /// Dark, as an editor's panels are, whatever the system uses. "system" still follows it when chosen.
@@ -55,11 +98,25 @@ impl Default for Settings {
             num_speakers: 0,
             active_profile: None,
             subtitle_style: crate::style::SubtitleStyle::default(),
+            remote_models: BTreeMap::new(),
+            openrouter_accepted: None,
+            openrouter_no_training: true,
+            ui_language: None,
         }
     }
 }
 
 impl Settings {
+    /// The OpenRouter model `task` runs on, or `None` for the local model. Nothing goes to OpenRouter until the
+    /// user has accepted the current version of the warning.
+    pub fn remote_model(&self, task: AiTask) -> Option<&str> {
+        self.remote_models
+            .get(&task)
+            .map(|m| m.trim())
+            .filter(|m| !m.is_empty())
+            .filter(|_| self.openrouter_accepted == Some(crate::openrouter::WARNING_VERSION))
+    }
+
     /// Default results folder: `<Documents>/<app folder>`.
     pub fn default_output_dir() -> PathBuf {
         dirs::document_dir()
@@ -121,6 +178,27 @@ mod tests {
             serde_json::from_str::<Settings>("{}").unwrap(),
             Settings::default()
         );
+    }
+
+    #[test]
+    fn a_task_goes_to_openrouter_only_after_the_current_warning_was_accepted() {
+        let mut s = Settings::default();
+        assert!(s.openrouter_no_training);
+        s.remote_models
+            .insert(AiTask::Translate, " openai/gpt-4o-mini ".into());
+        assert_eq!(s.remote_model(AiTask::Translate), None);
+        s.openrouter_accepted = Some(crate::openrouter::WARNING_VERSION - 1);
+        assert_eq!(s.remote_model(AiTask::Translate), None);
+        s.openrouter_accepted = Some(crate::openrouter::WARNING_VERSION);
+        assert_eq!(
+            s.remote_model(AiTask::Translate),
+            Some("openai/gpt-4o-mini")
+        );
+        assert_eq!(s.remote_model(AiTask::Cleanup), None);
+
+        let json = serde_json::to_string(&s).unwrap();
+        assert!(json.contains("\"translate\":\"") && !json.contains("sk-or"));
+        assert_eq!(serde_json::from_str::<Settings>(&json).unwrap(), s);
     }
 
     #[test]

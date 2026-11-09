@@ -14,6 +14,7 @@ pub mod fsio;
 pub mod history;
 pub mod lang;
 pub mod marks;
+pub mod openrouter;
 pub mod profiles;
 pub mod project;
 pub mod prompts;
@@ -27,6 +28,7 @@ pub mod subtitles;
 pub mod tools;
 pub mod transcript;
 pub mod translate;
+pub mod voices;
 pub mod workspace;
 
 /// Folder name under the per-user data / config dirs (`%LOCALAPPDATA%\ViPr`, ...).

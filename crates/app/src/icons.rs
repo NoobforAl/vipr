@@ -1,8 +1,10 @@
 //! Line icons (24x24, stroke only). Shapes follow the Lucide set (ISC licence). The SVG widget tints
 //! them with the colour we pass, so the stroke colour inside the file does not matter.
 
-use iced::widget::{container, svg, text, tooltip};
-use iced::{Color, Element, Length};
+use crate::i18n::{container, text};
+use iced::widget::canvas::{LineCap, Path, Stroke, path};
+use iced::widget::{canvas, svg, tooltip};
+use iced::{Color, Element, Length, Radians, Rectangle, mouse};
 
 use crate::theme::{self, Tokens};
 
@@ -72,11 +74,6 @@ pub const BOOKMARK: &str = include_str!("../../../assets/icons/phosphor/bookmark
 pub const REFRESH: &str = include_str!("../../../assets/icons/phosphor/arrow-clockwise.svg");
 pub const FOLLOW: &str = include_str!("../../../assets/icons/phosphor/crosshair-simple.svg");
 
-/// Spinner: a faint ring with a comet on it, bright at its head and fading along its tail. Rotate it to animate.
-pub const SPINNER: &str = icon_src!(
-    r#"<circle cx="12" cy="12" r="9" stroke-opacity="0.15" stroke-width="2.6"/><g stroke-width="2.6"><path d="M3 12a9 9 0 0 1 2.64-6.36" stroke-opacity="0.2" stroke-linecap="butt"/><path d="M5.64 5.64A9 9 0 0 1 12 3" stroke-opacity="0.45" stroke-linecap="butt"/><path d="M12 3a9 9 0 0 1 6.36 2.64" stroke-opacity="0.72" stroke-linecap="butt"/><path d="M18.36 5.64A9 9 0 0 1 21 12"/></g>"#
-);
-
 // Window buttons (minimize / maximize / restore / close). A separate 10 x 10 grid with 1 px strokes:
 // the same proportions as the Windows caption glyphs, and much crisper than the 24 px line icons at this size.
 macro_rules! win_src {
@@ -98,18 +95,50 @@ pub const WIN_RESTORE: &str = win_src!(
 );
 pub const WIN_CLOSE: &str = win_src!(r#"<path d="M0.9 0.9 9.1 9.1M9.1 0.9 0.9 9.1"/>"#);
 
-/// Draw an icon `size` px wide, tinted `color`.
+/// Draw an icon `size` px wide, tinted `color`. A back arrow points the other way in a right-to-left interface.
 pub fn icon<'a, M: 'a>(src: &'static str, size: f32, color: Color) -> Element<'a, M> {
+    let backwards = std::ptr::eq(src, ARROW_LEFT) || std::ptr::eq(src, BACK);
+    let turn = if backwards && crate::i18n::rtl() {
+        std::f32::consts::PI
+    } else {
+        0.0
+    };
     svg(svg::Handle::from_memory(src.as_bytes()))
         .width(Length::Fixed(size))
         .height(Length::Fixed(size))
         .style(move |_, _| svg::Style { color: Some(color) })
+        .rotation(iced::Rotation::Floating(iced::Radians(turn)))
         .into()
 }
 
-/// How far a spinner has turned after `clock` seconds, in radians.
-pub fn spin_angle(clock: f32) -> f32 {
-    (clock * 7.0) % std::f32::consts::TAU
+/// Where the spinner's arc starts and ends after `clock` seconds, in radians clockwise from 12 o'clock.
+///
+/// The whole spinner turns steadily while, in each cycle, the arc's head runs ahead (the arc grows) and then its
+/// tail catches up (the arc shrinks), as the Material and Fluent spinners do. Each cycle starts where the last one
+/// stopped, so the arc never jumps.
+pub fn arc_span(clock: f32) -> (f32, f32) {
+    use std::f32::consts::{FRAC_PI_2, TAU};
+    /// One grow and one shrink, in seconds.
+    const CYCLE: f32 = 1.5;
+    /// Shortest and longest arc: about 20 and 270 degrees.
+    const SHORTEST: f32 = 0.35;
+    const LONGEST: f32 = 4.7;
+    /// Seconds for one steady turn of the whole spinner.
+    const TURN: f32 = 2.2;
+
+    let grow = LONGEST - SHORTEST;
+    let smooth = |x: f32| x * x * (3.0 - 2.0 * x);
+    let cycles = clock.max(0.0) / CYCLE;
+    let done = cycles.floor();
+    let p = cycles - done;
+    let (tail, head) = if p < 0.5 {
+        (0.0, SHORTEST + grow * smooth(p * 2.0))
+    } else {
+        (grow * smooth((p - 0.5) * 2.0), LONGEST)
+    };
+    // Every finished cycle leaves the tail `grow` further on; fold that into one turn to keep the numbers small.
+    let base = (clock.max(0.0) * TAU / TURN + done * grow) % TAU - FRAC_PI_2;
+    (base + tail, base + head)
 }
 
 /// An info mark that shows `tip` on hover: help that is there when wanted and out of the way otherwise.
@@ -126,12 +155,85 @@ pub fn info_tip<'a, M: 'a>(tip: &'a str, t: Tokens) -> Element<'a, M> {
     .into()
 }
 
-/// A spinner turned by `angle` radians (call again with a new angle to animate it).
-pub fn spinner<'a, M: 'a>(angle: f32, size: f32, color: Color) -> Element<'a, M> {
-    svg(svg::Handle::from_memory(SPINNER.as_bytes()))
+/// The loading spinner as it is after `clock` seconds: a faint track with an arc running round it (call again with
+/// a later clock to animate it). Drawn as vector paths, so it stays sharp at any size and screen scale.
+pub fn spinner<'a, M: 'a>(clock: f32, size: f32, color: Color) -> Element<'a, M> {
+    canvas(Spinner { clock, color })
         .width(Length::Fixed(size))
         .height(Length::Fixed(size))
-        .style(move |_, _| svg::Style { color: Some(color) })
-        .rotation(iced::Rotation::Floating(iced::Radians(angle)))
         .into()
+}
+
+struct Spinner {
+    clock: f32,
+    color: Color,
+}
+
+impl<M> canvas::Program<M> for Spinner {
+    type State = ();
+
+    fn draw(
+        &self,
+        _state: &(),
+        renderer: &iced::Renderer,
+        _theme: &iced::Theme,
+        bounds: Rectangle,
+        _cursor: mouse::Cursor,
+    ) -> Vec<canvas::Geometry> {
+        let mut frame = canvas::Frame::new(renderer, bounds.size());
+        let size = bounds.width.min(bounds.height);
+        // About 1/9 of the size: 2 px at 18 px, the weight of the line icons next to it.
+        let width = (size / 9.0).max(1.5);
+        let radius = (size - width) / 2.0;
+        let center = frame.center();
+        frame.stroke(
+            &Path::circle(center, radius),
+            Stroke::default()
+                .with_color(theme::with_alpha(self.color, 0.2))
+                .with_width(width),
+        );
+        let (start, end) = arc_span(self.clock);
+        let arc = Path::new(|b| {
+            b.arc(path::Arc {
+                center,
+                radius,
+                start_angle: Radians(start),
+                end_angle: Radians(end),
+            });
+        });
+        frame.stroke(
+            &arc,
+            Stroke::default()
+                .with_color(self.color)
+                .with_width(width)
+                .with_line_cap(LineCap::Round),
+        );
+        vec![frame.into_geometry()]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::arc_span;
+
+    #[test]
+    fn the_arc_never_jumps_and_stays_between_its_shortest_and_longest() {
+        let step = 1.0 / 240.0;
+        let mut last = arc_span(0.0);
+        for i in 1..(240 * 10) {
+            let now = arc_span(i as f32 * step);
+            let length = now.1 - now.0;
+            assert!(
+                (0.3..=4.75).contains(&length),
+                "length {length} at frame {i}"
+            );
+            // Compare both ends on the circle, so the fold back into one turn doesn't count as a jump.
+            for (a, b) in [(last.0, now.0), (last.1, now.1)] {
+                let moved = (b - a).rem_euclid(std::f32::consts::TAU);
+                let moved = moved.min(std::f32::consts::TAU - moved);
+                assert!(moved < 0.1, "an end moved {moved} rad at frame {i}");
+            }
+            last = now;
+        }
+    }
 }

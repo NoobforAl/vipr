@@ -5,6 +5,7 @@ members = [
   "crates/engine",
   "crates/engine-cli",
   "crates/app",
+  "crates/i18n-macros",
   "crates/asr-worker",
   "crates/diar-worker",
   "crates/llm-worker",
@@ -15,6 +16,7 @@ default-members = [
   "crates/engine",
   "crates/engine-cli",
   "crates/app",
+  "crates/i18n-macros",
 ]
 
 [workspace.package]

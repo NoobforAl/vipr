@@ -4,9 +4,15 @@
 //! a transcript viewer, and a Settings popup. Work is done by separate worker processes
 //! (see `pipeline.rs`); this file only draws and routes messages.
 
+// A release build is a GUI program: no console window opens beside it on Windows. Debug builds keep the console for
+// `make dev`'s backtraces; a release build's panics still reach `panic.log` (see `log_panics`).
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod cloud_ui;
 mod export;
 mod export_ui;
 mod fade;
+mod i18n;
 mod icons;
 mod import_ui;
 mod jobs;
@@ -19,6 +25,7 @@ mod profiles_ui;
 mod progress;
 mod review_ui;
 mod saver;
+mod secret;
 mod theme;
 mod workspace_ui;
 
@@ -32,15 +39,16 @@ use engine::download::{ModelStore, Status};
 use engine::lang::{LANGUAGES, clean_separators};
 use engine::project::ProjectPaths;
 use engine::registry::{Fit, ModelEntry, Preset, Registry, Role, fit};
-use engine::settings::Settings;
+use engine::settings::{AiTask, Settings};
 use engine::transcript::{Transcript, clock};
 use engine::translate::PromptStyle;
 use gpu_detect::Detection;
+use i18n::{column, container, row, text, tr, trn};
 use iced::futures::channel::mpsc;
 use iced::futures::{SinkExt, Stream, StreamExt};
 use iced::widget::{
-    center, column, combo_box, container, mouse_area, opaque, pick_list, progress_bar, responsive,
-    row, scrollable, space, stack, svg, text, text_editor, text_input, toggler, tooltip,
+    center, combo_box, mouse_area, opaque, pick_list, progress_bar, responsive, scrollable, space,
+    stack, svg, text_editor, text_input, toggler, tooltip,
 };
 use iced::{
     Alignment, Color, Element, Font, Length, Size, Subscription, Task, event, font, keyboard,
@@ -66,15 +74,51 @@ const ROLES: [Role; 5] = [
 /// A change of page fades in over this.
 const PAGE_FADE: Duration = Duration::from_millis(280);
 
-const CATEGORIES: [(&str, &str); 7] = [
-    ("default", "General"),
-    ("software-meeting", "Software / dev meeting"),
-    ("interview", "Interview"),
-    ("lecture-training", "Lecture / training"),
-    ("client-sales-call", "Client or sales call"),
-    ("podcast-conversation", "Podcast / conversation"),
-    ("casual-chat", "Casual chat"),
-];
+/// Why a voice could not be remembered, in the interface language.
+fn remember_error_text(e: &engine::voices::RememberError) -> String {
+    use engine::voices::{MIN_SECONDS, RememberError};
+    match e {
+        RememberError::NoName => tr!("Type the speaker's name first.").to_string(),
+        RememberError::NoPrint => tr!(
+            "This transcript has no voice information. Transcribe the recording again to remember voices from it."
+        )
+        .to_string(),
+        RememberError::TooShort(s) => tr!(
+            "This speaker talks for only {seconds} seconds, too little to recognise them by. At least {needed} seconds are needed.",
+            seconds = format!("{s:.0}"),
+            needed = format!("{MIN_SECONDS:.0}")
+        ),
+        RememberError::OtherModel { library, print } => tr!(
+            "The known voices were made with {library}, but this transcript with {print}. Choose {library} as the speaker identity model again, or forget the known voices first."
+        ),
+    }
+}
+
+/// An entry of the interface-language picker: a language, or `None` for "the system's".
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct LanguageChoiceUi(Option<&'static i18n::Language>);
+
+impl std::fmt::Display for LanguageChoiceUi {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.0 {
+            Some(l) => f.write_str(l.native),
+            None => f.write_str(tr!("Same as the system")),
+        }
+    }
+}
+
+/// Kinds of recording, for the prompts: (prompt file id, label).
+fn categories() -> [(&'static str, &'static str); 7] {
+    [
+        ("default", tr!("General")),
+        ("software-meeting", tr!("Software / dev meeting")),
+        ("interview", tr!("Interview")),
+        ("lecture-training", tr!("Lecture / training")),
+        ("client-sales-call", tr!("Client or sales call")),
+        ("podcast-conversation", tr!("Podcast / conversation")),
+        ("casual-chat", tr!("Casual chat")),
+    ]
+}
 
 /// File types offered by the file picker. The first group is read by ViPr itself; the second needs ffmpeg.
 const MEDIA_EXTENSIONS: &[&str] = &[
@@ -123,9 +167,21 @@ fn log_panics() {
     }));
 }
 
+/// The interface font, bundled so the app looks the same on every computer. Noto Sans covers Latin, Greek, Cyrillic
+/// and Vietnamese; text in other scripts (Persian, Arabic, Chinese, Hindi...) is shaped and drawn with the system's
+/// own font for that script, because iced falls back per character. Licence: assets/fonts/noto-sans/LICENSE (OFL).
+const UI_FONT: Font = Font::with_name("Noto Sans");
+const NOTO_SANS_REGULAR: &[u8] =
+    include_bytes!("../../../assets/fonts/noto-sans/NotoSans-Regular.ttf");
+const NOTO_SANS_SEMIBOLD: &[u8] =
+    include_bytes!("../../../assets/fonts/noto-sans/NotoSans-SemiBold.ttf");
+
 fn main() -> iced::Result {
     log_panics();
     iced::application(App::new, App::step, App::view)
+        .font(NOTO_SANS_REGULAR)
+        .font(NOTO_SANS_SEMIBOLD)
+        .default_font(UI_FONT)
         .title(|_: &App| format!("{APP_NAME} {VERSION}"))
         .theme(|app: &App| app.tokens.theme())
         .subscription(App::subscription)
@@ -453,8 +509,12 @@ enum Message {
     CopyRow(usize),
     RenameSpeaker(usize, String),
     SaveNames,
+    /// Keep speaker `i`'s voice as a known voice of the open (saved) project.
+    RememberVoice(usize),
     // settings
     SetTheme(String),
+    /// Interface language code; `None` follows the system.
+    SetLanguage(Option<&'static str>),
     ChooseOutput,
     ChooseFfmpeg,
     GetFfmpeg,
@@ -483,6 +543,7 @@ enum Message {
     Review(review_ui::Msg),
     Jobs(jobs::Msg),
     Workspace(workspace_ui::Msg),
+    Cloud(cloud_ui::Msg),
 }
 
 // ------------------------------------------------------------------ app state
@@ -491,6 +552,7 @@ struct App {
     /// `None` until the background detection has finished.
     detection: Option<Detection>,
     epoch: Instant,
+    /// Seconds since start at the last animation tick; spinners are drawn from it.
     spin: f32,
     registry: Result<Registry, String>,
     store: ModelStore,
@@ -545,6 +607,8 @@ struct App {
     /// A page change is fading in: since when, and the old page's background.
     page_fade: Option<(Instant, iced::Color)>,
     profiles: profiles_ui::State,
+    /// The OpenRouter key and which AI job runs where.
+    cloud: cloud_ui::State,
     import: import_ui::State,
     export: export_ui::State,
     review: review_ui::State,
@@ -556,6 +620,11 @@ impl App {
     fn new() -> (Self, Task<Message>) {
         let registry = Registry::load_default(None).map_err(|e| e.to_string());
         let settings = Settings::load();
+        // before anything is drawn, so the first frame is already in the chosen language
+        match settings.ui_language.as_deref() {
+            Some(code) => i18n::set(code),
+            None => i18n::set(i18n::system_language()),
+        }
         // saved choices now; the recommended models for the other roles are filled in once the hardware is known
         let mut selection = HashMap::new();
         if let Ok(reg) = &registry {
@@ -619,6 +688,7 @@ impl App {
             marks: marks_ui::State::default(),
             page_fade: None,
             profiles: profiles_ui::State::default(),
+            cloud: cloud_ui::State::default(),
             import: import_ui::State::default(),
             export: export_ui::State::default(),
             review: review_ui::State::default(),
@@ -650,6 +720,7 @@ impl App {
         let (task, out) = profiles_ui::init(&mut app.profiles);
         tasks.push(task.map(Message::Profiles));
         tasks.push(app.handle_out(out));
+        cloud_ui::init(&mut app.cloud);
         (app, Task::batch(tasks))
     }
 
@@ -715,12 +786,128 @@ impl App {
         .unwrap_or_default()
     }
 
+    /// The local models the chosen work needs. An AI model every job of which runs on OpenRouter is left out, so
+    /// nobody is asked to download a model they don't use.
     fn selected_entries(&self) -> Vec<&ModelEntry> {
+        let remote = |tasks: &[AiTask]| {
+            tasks
+                .iter()
+                .all(|t| self.settings.remote_model(*t).is_some())
+        };
         ROLES
             .iter()
             .chain(std::iter::once(&Role::Translate))
+            .filter(|r| match r {
+                Role::Llm => !remote(&[AiTask::Cleanup, AiTask::Compare, AiTask::Chapters]),
+                // translation falls back to the general model when no translation model is chosen
+                Role::Translate => !remote(&[AiTask::Translate]),
+                _ => true,
+            })
             .filter_map(|r| self.entry(*r))
             .collect()
+    }
+
+    /// "Remember this voice" after speaker `i`'s name; off, with the reason, in an unsaved project.
+    fn remember_button<'a>(&self, i: usize) -> Element<'a, Message> {
+        let t = self.tokens;
+        let saved = self.saved_project_file().is_some();
+        let tip = if saved {
+            tr!(
+                "Remember this voice: later recordings in this project name this speaker by themselves"
+            )
+        } else {
+            tr!("Save the project first: known voices are kept with the project")
+        };
+        tooltip(
+            button(icons::icon(
+                icons::BOOKMARK,
+                15.0,
+                if saved { t.text } else { t.faint },
+            ))
+            .padding(6)
+            .style(theme::ghost(t))
+            .on_press_maybe(saved.then_some(Message::RememberVoice(i))),
+            container(text(tip).size(12).color(t.text))
+                .padding([6, 10])
+                .max_width(300)
+                .style(theme::toast(t)),
+            tooltip::Position::Bottom,
+        )
+        .gap(6)
+        .into()
+    }
+
+    /// Saves speaker `i` of the open transcript as a known voice of the project, under the name typed or saved.
+    fn remember_voice(&mut self, i: usize) -> Result<String, String> {
+        let project = self
+            .saved_project_file()
+            .ok_or(tr!(
+                "Save the project first: known voices are kept with the project."
+            ))?
+            .to_path_buf();
+        let Page::Transcript(id) = self.page else {
+            return Err(tr!("Open the transcript first.").into());
+        };
+        let typed = self
+            .name_edits
+            .get(i)
+            .map(|n| n.trim().to_string())
+            .unwrap_or_default();
+        if !typed.is_empty() {
+            // the name is used as it is shown, so a typed one is saved first
+            let _ = self.update(Message::SaveNames);
+        }
+        let j = self
+            .job(id)
+            .ok_or(tr!("The recording is no longer in the list."))?;
+        let (Some(paths), Some(tr)) = (&j.paths, &j.transcript) else {
+            return Err(tr!("This recording has no finished transcript.").into());
+        };
+        let name = if typed.is_empty() {
+            tr.speaker_name(i)
+        } else {
+            typed
+        };
+        // "Speaker 2" names nobody
+        let name = if name == format!("Speaker {0}", i + 1) {
+            String::new()
+        } else {
+            name
+        };
+        let no_print = || remember_error_text(&engine::voices::RememberError::NoPrint);
+        let diar = engine::diar::DiarResult::load(&paths.turns()).map_err(|_| no_print())?;
+        let print = diar.speakers.get(i).ok_or_else(no_print)?;
+        let mut library =
+            engine::voices::VoiceLibrary::load(&project).map_err(|e| e.to_string())?;
+        library
+            .remember(&name, print, &diar.embedding_model, &j.name())
+            .map_err(|e| remember_error_text(&e))?;
+        library.save(&project).map_err(|e| e.to_string())?;
+        Ok(name)
+    }
+
+    /// The open project's file when it is saved. An unsaved project has no place for known voices.
+    fn saved_project_file(&self) -> Option<&std::path::Path> {
+        self.workspace
+            .open
+            .as_ref()
+            .filter(|o| !o.temporary())
+            .map(|o| o.path.as_path())
+    }
+
+    /// The engine an AI job runs on: the OpenRouter model the user moved it to, else the downloaded local model.
+    fn llm_engine(&self, task: AiTask) -> Option<pipeline::LlmEngine> {
+        if let Some(model) = self.settings.remote_model(task) {
+            return Some(pipeline::LlmEngine::OpenRouter {
+                model: model.to_string(),
+                no_training: self.settings.openrouter_no_training,
+            });
+        }
+        let local = match task {
+            AiTask::Translate => self.translate_model_path(),
+            AiTask::Cleanup | AiTask::Compare | AiTask::Chapters => self.model_path(Role::Llm),
+        };
+        local.map(pipeline::LlmEngine::Local)
     }
 
     /// Speech recognition and silence detection are required to transcribe.
@@ -740,7 +927,7 @@ impl App {
             || jobs::busy(&self.queue)
     }
 
-    /// Rotating arc, for "working on it" states.
+    /// Growing and shrinking arc, for "working on it" states.
     fn spinner<'a>(&self, size: f32, color: Color) -> Element<'a, Message> {
         icons::spinner(self.spin, size, color)
     }
@@ -997,7 +1184,7 @@ impl App {
         .align_y(Alignment::Center);
         if self.reviewable.contains(&id) {
             top = top.push(
-                button(text("Review").size(13))
+                button(text(tr!("Review")).size(13))
                     .padding([6, 12])
                     .style(theme::action(t, false))
                     .on_press(Message::Go(Page::Review(id))),
@@ -1037,10 +1224,9 @@ impl App {
             return Task::none();
         };
         let model = match kind {
-            out::JobKind::Translate { .. } => self.translate_model_path(),
-            out::JobKind::Compare { .. } | out::JobKind::Chapters { .. } => {
-                self.model_path(Role::Llm)
-            }
+            out::JobKind::Translate { .. } => self.llm_engine(AiTask::Translate),
+            out::JobKind::Compare { .. } => self.llm_engine(AiTask::Compare),
+            out::JobKind::Chapters { .. } => self.llm_engine(AiTask::Chapters),
             out::JobKind::Export { .. } | out::JobKind::ExportSequence { .. } => None,
         };
         let context = jobs::JobContext {
@@ -1062,19 +1248,25 @@ impl App {
         let (Some(asr), Some(vad)) = (self.model_path(Role::Asr), self.model_path(Role::Vad))
         else {
             self.jobs[idx].state = JobState::Failed;
-            self.jobs[idx].error = Some("Download the speech models in Settings first.".into());
+            self.jobs[idx].error =
+                Some(tr!("Download the speech models in Settings first.").into());
             return self.start_next();
         };
         let diar_models = self
             .model_path(Role::DiarSegmentation)
             .zip(self.model_path(Role::DiarEmbedding));
         let llm_model = if self.settings.cleanup {
-            self.model_path(Role::Llm)
+            self.llm_engine(AiTask::Cleanup)
         } else {
             None
         };
         let out_dir = self.output_dir();
         let num_speakers = self.settings.num_speakers;
+        // an unreadable library only means no names are filled in; the run goes on
+        let known_voices = self
+            .saved_project_file()
+            .and_then(|p| engine::voices::VoiceLibrary::load(p).ok())
+            .filter(|l| !l.voices.is_empty());
 
         let job = &mut self.jobs[idx];
         job.about.speaker_names = job
@@ -1085,7 +1277,7 @@ impl App {
         job.state = JobState::Running;
         job.steps.clear();
         job.step = 0;
-        job.detail = "Starting".into();
+        job.detail = tr!("Starting").into();
         job.step_progress = 0.0;
         job.progress = 0.0;
         job.shown_progress = 0.0;
@@ -1105,13 +1297,14 @@ impl App {
             diar_models,
             llm_model,
             glossary: pipeline::find_glossary(),
+            known_voices,
         };
         self.running = Some(id);
         pipeline::reset_cancel();
         if let Some(profile) = profiles_ui::active(&self.profiles, &self.settings)
             && let Err(e) = pipeline::apply_profile(&mut input, &profile)
         {
-            self.alert(&format!(
+            self.alert(&tr!(
                 "The active profile could not be used for this run: {e}"
             ));
         }
@@ -1171,7 +1364,7 @@ impl App {
                 Task::none()
             }
             Message::Tick => {
-                self.spin = icons::spin_angle(self.epoch.elapsed().as_secs_f32());
+                self.spin = self.epoch.elapsed().as_secs_f32();
                 jobs::tick(&mut self.queue);
                 if let Some(id) = self.running
                     && let Some(j) = self.job_mut(id)
@@ -1283,7 +1476,9 @@ impl App {
             Message::FocusNext => iced::widget::operation::focus_next(),
             Message::FocusPrevious => iced::widget::operation::focus_previous(),
             Message::Escape => {
-                if self.workspace.is_asking() {
+                if cloud_ui::is_warning_open(&self.cloud) {
+                    self.update(Message::Cloud(cloud_ui::Msg::Decline))
+                } else if self.workspace.is_asking() {
                     self.update(Message::Workspace(workspace_ui::Msg::AnswerCancel))
                 } else if export_ui::is_open(&self.export) {
                     self.update(Message::Export(export_ui::Msg::Close))
@@ -1335,7 +1530,7 @@ impl App {
                             added.push(id);
                         }
                         engine::audio::Probe::NeedsFfmpeg => {
-                            skipped.push(format!("{name}: this format needs ffmpeg"));
+                            skipped.push(tr!("{name}: this format needs ffmpeg"));
                             if !self.waiting_for_ffmpeg.contains(&f) {
                                 self.waiting_for_ffmpeg.push(f);
                             }
@@ -1534,7 +1729,7 @@ impl App {
                                 j.state = JobState::Waiting;
                                 j.cancelled = false;
                                 j.notes
-                                    .push("Cancelled. Press Start to run it again.".into());
+                                    .push(tr!("Cancelled. Press Start to run it again.").into());
                             } else {
                                 j.state = JobState::Failed;
                                 j.error = Some(e);
@@ -1652,7 +1847,7 @@ impl App {
                 Message::ResultLoaded,
             ),
             Message::ResultLoaded(Err(e)) => {
-                self.alert(&format!("That result could not be opened: {e}"));
+                self.alert(&tr!("That result could not be opened: {e}"));
                 Task::none()
             }
             Message::ResultLoaded(Ok(loaded)) => {
@@ -1674,9 +1869,7 @@ impl App {
                 if let Some(paths) = self.job(id).and_then(|j| j.paths.clone())
                     && let Err(e) = jobs::locate_media(&paths, &path)
                 {
-                    self.alert(&format!(
-                        "The new place of the media could not be saved: {e}"
-                    ));
+                    self.alert(&tr!("The new place of the media could not be saved: {e}"));
                 }
                 self.ws_relinked(id, &path);
                 if let Some(j) = self.job_mut(id) {
@@ -1760,6 +1953,18 @@ impl App {
                 }
                 Task::none()
             }
+            Message::RememberVoice(i) => {
+                let remembered = self.remember_voice(i);
+                self.ws_reload_voices();
+                let out = match remembered {
+                    Ok(name) => Out::Notice(tr!(
+                        "{0} is now a known voice. Later recordings in this project will name them by themselves.",
+                        clean_separators(&name)
+                    )),
+                    Err(e) => Out::Alert(clean_separators(&e)),
+                };
+                self.handle_out(out)
+            }
             Message::SaveNames => {
                 if let Page::Transcript(id) = self.page {
                     let edits = self.name_edits.clone();
@@ -1779,6 +1984,12 @@ impl App {
                 Task::none()
             }
 
+            Message::SetLanguage(code) => {
+                self.settings.ui_language = code.map(str::to_string);
+                i18n::set(code.unwrap_or_else(i18n::system_language));
+                self.save_settings();
+                Task::none()
+            }
             Message::SetTheme(mode) => {
                 self.settings.theme = mode;
                 self.recompute_tokens();
@@ -1898,6 +2109,14 @@ impl App {
                 }
                 Task::batch([task.map(Message::Profiles), self.handle_out(out)])
             }
+            Message::Cloud(msg) => {
+                let before = self.settings.clone();
+                let (task, out) = cloud_ui::update(&mut self.cloud, msg, &mut self.settings);
+                if self.settings != before {
+                    self.save_settings();
+                }
+                Task::batch([task.map(Message::Cloud), self.handle_out(out)])
+            }
             Message::Import(msg) => {
                 let (task, out) = import_ui::update(&mut self.import, msg);
                 Task::batch([task.map(Message::Import), self.handle_out(out)])
@@ -1965,7 +2184,7 @@ impl App {
             return Task::none();
         };
         if !job.media.is_file() {
-            self.alert("The recording for this result is not where it was. Open the player once to find it again.");
+            self.alert(tr!("The recording for this result is not where it was. Open the player once to find it again."));
             return Task::none();
         }
         let duration = self
@@ -2194,15 +2413,29 @@ impl App {
         }
 
         if self.settings_open {
+            let warning = cloud_ui::is_warning_open(&self.cloud);
+            // under the warning, Settings stays visible but out of the Tab order
+            let dialog = kbutton::while_inert(warning, || self.settings_dialog());
             layers.push(opaque(
                 mouse_area(
-                    container(center(opaque(self.settings_dialog())).padding(24))
+                    container(center(opaque(dialog)).padding(24))
                         .width(Length::Fill)
                         .height(Length::Fill)
                         .style(theme::scrim()),
                 )
                 .on_press(Message::CloseSettings),
             ));
+            if warning {
+                layers.push(opaque(
+                    container(center(opaque(
+                        cloud_ui::warning_view(&self.cloud, t).map(Message::Cloud),
+                    )))
+                    .padding(24)
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .style(theme::scrim()),
+                ));
+            }
         }
         if import_ui::is_open(&self.import) {
             layers.push(opaque(
@@ -2289,8 +2522,7 @@ impl App {
                             .width(Length::Fixed(18.0))
                             .height(Length::Fixed(18.0)),
                         text(match self.ws_title() {
-                            Some(project) =>
-                                format!("{APP_NAME}  ·  {}", clean_separators(&project)),
+                            Some(project) => tr!("{APP_NAME}  ·  {0}", clean_separators(&project)),
                             None => APP_NAME.to_string(),
                         })
                         .size(13)
@@ -2358,7 +2590,7 @@ impl App {
             None => row![
                 self.spinner(16.0, t.muted),
                 column![
-                    text("Detecting hardware").size(12).color(t.muted),
+                    text(tr!("Detecting hardware")).size(12).color(t.muted),
                     self.skeleton(Length::Fixed(84.0), 8.0)
                 ]
                 .spacing(5),
@@ -2379,7 +2611,7 @@ impl App {
                             .size(12)
                             .font(semibold())
                             .color(t.text),
-                        text(gpu.unwrap_or_else(|| "No GPU found".into()))
+                        text(gpu.unwrap_or_else(|| tr!("No GPU found").into()))
                             .size(12)
                             .color(t.muted),
                     ]
@@ -2400,29 +2632,33 @@ impl App {
                 nav_button(
                     t,
                     icons::FILE_TEXT,
-                    "Transcripts",
+                    tr!("Transcripts"),
                     !self.settings_open && self.page != Page::Projects,
                     Message::Back
                 ),
                 nav_button(
                     t,
                     icons::FOLDER,
-                    "Projects",
+                    tr!("Projects"),
                     !self.settings_open && self.page == Page::Projects,
                     Message::Go(Page::Projects)
                 ),
                 nav_button(
                     t,
                     icons::SLIDERS,
-                    "Settings",
+                    tr!("Settings"),
                     self.settings_open,
                     Message::OpenSettings
                 ),
                 space::vertical(),
                 hw,
-                text(format!("Version {VERSION}  -  English"))
-                    .size(11)
-                    .color(t.faint),
+                text(format!(
+                    "{}  -  {}",
+                    tr!("Version {VERSION}"),
+                    i18n::current().native
+                ))
+                .size(11)
+                .color(t.faint),
             ]
             .spacing(6)
             .padding([8, 16]),
@@ -2448,11 +2684,11 @@ impl App {
         let can_start = waiting > 0 && self.running.is_none() && self.can_transcribe();
 
         let start_label = if self.running.is_some() {
-            "Working...".to_string()
+            tr!("Working...").to_string()
         } else if waiting > 1 {
-            format!("Start {waiting} files")
+            tr!("Start {waiting} files")
         } else {
-            "Start".to_string()
+            tr!("Start").to_string()
         };
         let start_button: Element<'_, Message> = button(
             row![
@@ -2474,9 +2710,11 @@ impl App {
         let why_not_start = if can_start || self.running.is_some() {
             None
         } else if waiting == 0 {
-            Some("Add a recording first, then press Start.")
+            Some(tr!("Add a recording first, then press Start."))
         } else {
-            Some("Transcribing is not ready yet. See the notice on this page.")
+            Some(tr!(
+                "Transcribing is not ready yet. See the notice on this page."
+            ))
         };
         let start_button: Element<'_, Message> = match why_not_start {
             Some(why) => tooltip(
@@ -2494,7 +2732,7 @@ impl App {
             button(
                 row![
                     icons::icon(icons::PLUS, 16.0, t.text),
-                    text("Add files").size(14)
+                    text(tr!("Add files")).size(14)
                 ]
                 .spacing(8)
                 .align_y(Alignment::Center)
@@ -2507,8 +2745,8 @@ impl App {
         .spacing(10);
 
         let title = column![
-            text("Transcripts").size(22).font(semibold()).color(t.text),
-            text("Turn recordings into clean, speaker-labelled text and subtitles. Everything runs on this computer.")
+            text(tr!("Transcripts")).size(22).font(semibold()).color(t.text),
+            text(tr!("Turn recordings into clean, speaker-labelled text and subtitles. Everything runs on this computer."))
                 .size(13)
                 .color(t.muted),
         ]
@@ -2525,12 +2763,12 @@ impl App {
         };
 
         let open_saved = row![
-            text("Open a saved result:").size(13).color(t.muted),
-            button(text("Folder...").size(13))
+            text(tr!("Open a saved result:")).size(13).color(t.muted),
+            button(text(tr!("Folder...")).size(13))
                 .padding([6, 12])
                 .style(theme::outline_btn(t))
                 .on_press(Message::OpenResult { folder: true }),
-            button(text("File...").size(13))
+            button(text(tr!("File...")).size(13))
                 .padding([6, 12])
                 .style(theme::outline_btn(t))
                 .on_press(Message::OpenResult { folder: false }),
@@ -2552,14 +2790,14 @@ impl App {
                     row![
                         icons::icon(icons::ALERT, 20.0, t.warn),
                         column![
-                            text("Speech models are not downloaded yet").size(14).font(semibold()).color(t.text),
-                            text("Open Settings and download the models once; after that everything works offline.")
+                            text(tr!("Speech models are not downloaded yet")).size(14).font(semibold()).color(t.text),
+                            text(tr!("Open Settings and download the models once; after that everything works offline."))
                                 .size(13)
                                 .color(t.muted),
                         ]
                         .spacing(2)
                         .width(Length::Fill),
-                        button(text("Open Settings").size(13)).padding([8, 12]).style(theme::primary(t)).on_press(Message::OpenSettings),
+                        button(text(tr!("Open Settings")).size(13)).padding([8, 12]).style(theme::primary(t)).on_press(Message::OpenSettings),
                     ]
                     .spacing(12)
                     .align_y(Alignment::Center),
@@ -2603,8 +2841,8 @@ impl App {
         if let Some(job) = self.review_ready {
             list = list.push(
                 row![
-                    heading("The comparison is ready".to_string()).width(Length::Fill),
-                    button(text("Review").size(12))
+                    heading(tr!("The comparison is ready").to_string()).width(Length::Fill),
+                    button(text(tr!("Review")).size(12))
                         .padding([4, 10])
                         .style(theme::primary(t))
                         .on_press(Message::Go(Page::Review(job))),
@@ -2616,21 +2854,21 @@ impl App {
         if !self.notices.is_empty() {
             let problems = self.notices.iter().filter(|n| n.expires.is_none()).count();
             list = list.push(heading(match (self.notices.len(), problems) {
-                (1, 1) => "Problem".to_string(),
-                (1, _) => "Notice".to_string(),
-                (n, 0) => format!("{n} notices"),
-                (n, p) => format!("{n} messages, {p} to look at"),
+                (1, 1) => tr!("Problem").to_string(),
+                (1, _) => tr!("Notice").to_string(),
+                (n, 0) => tr!("{n} notices"),
+                (n, p) => tr!("{n} messages, {p} to look at"),
             }));
             for n in &self.notices {
                 list = list.push(text(n.text.clone()).size(12).color(t.muted));
             }
         }
         if let Some((lines, _)) = &self.notice {
-            list = list.push(heading(if lines.len() == 1 {
-                "1 file was not added".to_string()
-            } else {
-                format!("{} files were not added", lines.len())
-            }));
+            list = list.push(heading(trn!(
+                lines.len(),
+                "{n} file was not added",
+                "{n} files were not added"
+            )));
             for l in lines {
                 list = list.push(text(l.clone()).size(12).color(t.muted));
             }
@@ -2676,9 +2914,9 @@ impl App {
                     .center_x(Length::Fixed(68.0))
                     .center_y(Length::Fixed(68.0))
                     .style(theme::disc(theme::with_alpha(t.accent, 0.14))),
-                text("Drop videos or audio here").size(20).font(semibold()).color(t.text),
-                text("Most video and audio formats: mp4, mkv, mov, webm, avi, mp3, wav, m4a, flac, ogg, opus and more").size(13).color(t.muted),
-                button(row![icons::icon(icons::PLUS, 16.0, t.on_accent), text("Add files").size(14)].spacing(8).align_y(Alignment::Center))
+                text(tr!("Drop videos or audio here")).size(20).font(semibold()).color(t.text),
+                text(tr!("Most video and audio formats: mp4, mkv, mov, webm, avi, mp3, wav, m4a, flac, ogg, opus and more")).size(13).color(t.muted),
+                button(row![icons::icon(icons::PLUS, 16.0, t.on_accent), text(tr!("Add files")).size(14)].spacing(8).align_y(Alignment::Center))
                     .padding([10, 18])
                     .style(theme::primary(t))
                     .on_press(Message::AddFiles),
@@ -2705,16 +2943,16 @@ impl App {
         let meta = format!("{}  -  {}", human(j.size), folder);
 
         let (label, color) = match j.state {
-            JobState::Waiting => ("Waiting".to_string(), t.muted),
+            JobState::Waiting => (tr!("Waiting").to_string(), t.muted),
             JobState::Running => (
                 j.steps
                     .get(j.step)
                     .cloned()
-                    .unwrap_or_else(|| "Working".to_string()),
+                    .unwrap_or_else(|| tr!("Working").to_string()),
                 t.accent,
             ),
-            JobState::Done => ("Done".to_string(), t.ok),
-            JobState::Failed => ("Failed".to_string(), t.bad),
+            JobState::Done => (tr!("Done").to_string(), t.ok),
+            JobState::Failed => (tr!("Failed").to_string(), t.bad),
         };
 
         let mut head = row![
@@ -2754,9 +2992,12 @@ impl App {
             };
             head = head.push(
                 button(
-                    row![icons::icon(chevron, 14.0, t.text), text("About").size(13)]
-                        .spacing(6)
-                        .align_y(Alignment::Center),
+                    row![
+                        icons::icon(chevron, 14.0, t.text),
+                        text(tr!("About")).size(13)
+                    ]
+                    .spacing(6)
+                    .align_y(Alignment::Center),
                 )
                 .padding([6, 10])
                 .style(theme::ghost(t))
@@ -2787,7 +3028,7 @@ impl App {
                 }
                 if j.media_missing {
                     body = body.push(
-                        button(text("Find the recording...").size(13))
+                        button(text(tr!("Find the recording...")).size(13))
                             .padding([7, 12])
                             .style(theme::outline_btn(t))
                             .on_press(Message::LocateMedia(id)),
@@ -2806,9 +3047,9 @@ impl App {
                 body = body.push(
                     row![
                         text(format!(
-                            "{count} {}  -  {speakers} {}",
-                            if count == 1 { "turn" } else { "turns" },
-                            if speakers == 1 { "speaker" } else { "speakers" },
+                            "{}  -  {}",
+                            trn!(count, "{n} turn", "{n} turns"),
+                            trn!(speakers, "{n} speaker", "{n} speakers"),
                         ))
                         .size(13)
                         .color(t.muted)
@@ -2816,7 +3057,7 @@ impl App {
                         button(
                             row![
                                 icons::icon(icons::FOLDER, 15.0, t.text),
-                                text("Open folder").size(13)
+                                text(tr!("Open folder")).size(13)
                             ]
                             .spacing(6)
                             .align_y(Alignment::Center)
@@ -2827,7 +3068,7 @@ impl App {
                         button(
                             row![
                                 icons::icon(icons::FILE_TEXT, 15.0, t.text),
-                                text("View transcript").size(13)
+                                text(tr!("View transcript")).size(13)
                             ]
                             .spacing(6)
                             .align_y(Alignment::Center)
@@ -2855,7 +3096,7 @@ impl App {
         }
 
         if j.expanded && matches!(j.state, JobState::Waiting | JobState::Failed) {
-            let cats: Vec<Choice> = CATEGORIES
+            let cats: Vec<Choice> = categories()
                 .iter()
                 .map(|(s, n)| Choice {
                     id: s.to_string(),
@@ -2866,18 +3107,19 @@ impl App {
             body = body.push(
                 container(
                     column![
-                        text("Tell the app about this recording (optional). It helps fix names, jargon and wording.").size(12).color(t.muted),
+                        text(tr!("Tell the app about this recording (optional). It helps fix names, jargon and wording.")).size(12).color(t.muted),
                         row![
                             column![
-                                text("Type").size(12).color(t.muted),
-                                pick_list(cats, selected, move |c| Message::Category(id, c)).style(theme::pick(t)).padding(9).width(Length::Fill)
+                                text(tr!("Type")).size(12).color(t.muted),
+                                pick_list(cats, selected, move |c| Message::Category(id, c)).text_size(13).style(theme::pick(t)).padding(9).width(Length::Fill)
                             ]
                             .spacing(4)
                             .width(Length::FillPortion(2)),
                             column![
-                                text("What is it about?").size(12).color(t.muted),
-                                text_input("e.g. weekly call about the WhatsApp integration", &j.about.description)
+                                text(tr!("What is it about?")).size(12).color(t.muted),
+                                text_input(tr!("e.g. weekly call about the WhatsApp integration"), &j.about.description)
                                     .on_input(move |s| Message::Description(id, s))
+                                    .size(13)
                                     .style(theme::input(t))
                                     .padding(9)
                             ]
@@ -2886,8 +3128,8 @@ impl App {
                         ]
                         .spacing(12),
                         column![
-                            text("Speaker names (optional, in the order they first speak, separated by commas)").size(12).color(t.muted),
-                            text_input("e.g. Alex, Sam", &j.names_text).on_input(move |v| Message::SpeakerNames(id, v)).style(theme::input(t)).padding(9)
+                            text(tr!("Speaker names (optional, in the order they first speak, separated by commas)")).size(12).color(t.muted),
+                            text_input(tr!("e.g. Alex, Sam"), &j.names_text).on_input(move |v| Message::SpeakerNames(id, v)).size(13).style(theme::input(t)).padding(9)
                         ]
                         .spacing(4),
                     ]
@@ -2910,9 +3152,17 @@ impl App {
     fn play_button<'a>(&self, j: &Job) -> Element<'a, Message> {
         let t = self.tokens;
         let (icon, label, message) = if j.media_missing {
-            (icons::VIDEO, "Locate media", Message::LocateMedia(j.id))
+            (
+                icons::VIDEO,
+                tr!("Locate media"),
+                Message::LocateMedia(j.id),
+            )
         } else {
-            (icons::PLAY, "Open player", Message::Go(Page::Player(j.id)))
+            (
+                icons::PLAY,
+                tr!("Open player"),
+                Message::Go(Page::Player(j.id)),
+            )
         };
         button(
             row![icons::icon(icon, 15.0, t.on_accent), text(label).size(13)]
@@ -2976,7 +3226,7 @@ impl App {
             .steps
             .get(j.step)
             .cloned()
-            .unwrap_or_else(|| "Working".into());
+            .unwrap_or_else(|| tr!("Working").into());
 
         let mut items: Vec<Element<'a, Message>> = Vec::new();
         for (i, name) in j.steps.iter().enumerate() {
@@ -3039,7 +3289,7 @@ impl App {
         let elapsed = j.started.map(|s| s.elapsed().as_secs()).unwrap_or(0);
         let eta = (j.progress > 0.04 && j.progress < 1.0)
             .then(|| (elapsed as f32 * (1.0 - j.progress) / j.progress) as u64);
-        let mut meta = format!("{} elapsed", mmss(elapsed));
+        let mut meta = tr!("{0} elapsed", mmss(elapsed));
         if let Some(e) = eta {
             meta.push_str(&format!("  -  {}", time_left(e)));
         }
@@ -3048,8 +3298,8 @@ impl App {
         let mut col = column![
             stepper,
             row![
-                text(format!(
-                    "Step {} of {}  -  {}",
+                text(tr!(
+                    "Step {0} of {1}  -  {2}",
                     (j.step + 1).min(total),
                     total,
                     current
@@ -3063,9 +3313,12 @@ impl App {
                     .font(semibold())
                     .color(t.accent),
                 button(
-                    row![icons::icon(icons::X, 13.0, t.text), text("Cancel").size(13)]
-                        .spacing(6)
-                        .align_y(Alignment::Center)
+                    row![
+                        icons::icon(icons::X, 13.0, t.text),
+                        text(tr!("Cancel")).size(13)
+                    ]
+                    .spacing(6)
+                    .align_y(Alignment::Center)
                 )
                 .padding([6, 12])
                 .style(theme::outline_btn(t))
@@ -3077,7 +3330,7 @@ impl App {
         ]
         .spacing(10);
         let detail = if j.detail.is_empty() {
-            "Working...".to_string()
+            tr!("Working...").to_string()
         } else {
             clean_separators(&j.detail)
         };
@@ -3108,7 +3361,9 @@ impl App {
         let hardware: Element<'_, Message> = match &self.detection {
             None => row![
                 self.spinner(18.0, t.accent),
-                text("Detecting your hardware...").size(14).color(t.muted)
+                text(tr!("Detecting your hardware..."))
+                    .size(14)
+                    .color(t.muted)
             ]
             .spacing(10)
             .align_y(Alignment::Center)
@@ -3127,13 +3382,13 @@ impl App {
                     column![
                         text(
                             gpu.map(|g| g.name.clone())
-                                .unwrap_or_else(|| "No GPU found - using the CPU".into())
+                                .unwrap_or_else(|| tr!("No GPU found - using the CPU").into())
                         )
                         .size(14)
                         .color(t.text),
                         text(
                             gpu.and_then(|g| g.vram_mb)
-                                .map(|m| format!("{:.1} GB video memory", m as f64 / 1024.0))
+                                .map(|m| tr!("{0:.1} GB video memory", m as f64 / 1024.0))
                                 .unwrap_or_else(|| d.reason.clone())
                         )
                         .size(12)
@@ -3150,20 +3405,20 @@ impl App {
         let Some(u) = &self.usage else {
             // the first reading arrives within a second: show where the meters will appear
             let placeholders = column![
-                self.meter_placeholder("Processor"),
-                self.meter_placeholder("Memory (RAM)"),
-                self.meter_placeholder("Graphics card"),
-                self.meter_placeholder("Video memory"),
+                self.meter_placeholder(tr!("Processor")),
+                self.meter_placeholder(tr!("Memory (RAM)")),
+                self.meter_placeholder(tr!("Graphics card")),
+                self.meter_placeholder(tr!("Video memory")),
             ]
             .spacing(12);
             return section(
                 t,
-                "This computer",
+                tr!("This computer"),
                 column![
                     hardware,
                     row![
                         self.spinner(14.0, t.accent),
-                        text("Measuring usage...").size(12).color(t.muted)
+                        text(tr!("Measuring usage...")).size(12).color(t.muted)
                     ]
                     .spacing(8)
                     .align_y(Alignment::Center),
@@ -3180,10 +3435,10 @@ impl App {
         };
         let mut col = column![
             hardware,
-            meter(t, "Processor", u.cpu / 100.0, format!("{:.0}%", u.cpu)),
+            meter(t, tr!("Processor"), u.cpu / 100.0, format!("{:.0}%", u.cpu)),
             meter(
                 t,
-                "Memory (RAM)",
+                tr!("Memory (RAM)"),
                 ram_frac,
                 format!("{} / {}", human(u.ram_used), human(u.ram_total))
             ),
@@ -3192,10 +3447,15 @@ impl App {
         match (u.gpu.gpu_percent, u.gpu.vram_used_mb, u.gpu.vram_total_mb) {
             (Some(g), Some(used), Some(total)) => {
                 col = col
-                    .push(meter(t, "Graphics card", g as f32 / 100.0, format!("{g}%")))
                     .push(meter(
                         t,
-                        "Video memory",
+                        tr!("Graphics card"),
+                        g as f32 / 100.0,
+                        format!("{g}%"),
+                    ))
+                    .push(meter(
+                        t,
+                        tr!("Video memory"),
                         if total > 0 {
                             used as f32 / total as f32
                         } else {
@@ -3206,13 +3466,13 @@ impl App {
             }
             _ => {
                 col = col.push(
-                    text("Graphics card usage is not available for this GPU.")
+                    text(tr!("Graphics card usage is not available for this GPU."))
                         .size(12)
                         .color(t.muted),
                 );
             }
         }
-        section(t, "This computer", col.into())
+        section(t, tr!("This computer"), col.into())
     }
 
     // -------------------------------------------------------------- views: transcript
@@ -3220,10 +3480,10 @@ impl App {
     fn transcript_page(&self, id: u64) -> Element<'_, Message> {
         let t = self.tokens;
         let Some(j) = self.job(id) else {
-            return text("Transcript not found").into();
+            return text(tr!("Transcript not found")).into();
         };
         let Some(tr) = j.transcript.as_ref() else {
-            return text("Transcript not found").into();
+            return text(tr!("Transcript not found")).into();
         };
         let name = j.name();
         let copied_all = matches!(self.copied, Some((CopyTarget::All, _)));
@@ -3236,18 +3496,13 @@ impl App {
             column![
                 text(name).size(17).font(semibold()).color(t.text),
                 text(format!(
-                    "{}  -  {} {}  -  text {}",
+                    "{}  -  {}  -  {}",
                     clock(tr.audio_seconds),
-                    tr.utterances.len(),
-                    if tr.utterances.len() == 1 {
-                        "turn"
-                    } else {
-                        "turns"
-                    },
+                    trn!(tr.utterances.len(), "{n} turn", "{n} turns"),
                     if tr.refined {
-                        "cleaned up by AI"
+                        tr!("text cleaned up by AI")
                     } else {
-                        "as heard"
+                        tr!("text as heard")
                     }
                 ))
                 .size(12)
@@ -3266,7 +3521,12 @@ impl App {
                         15.0,
                         if copied_all { t.ok } else { t.text }
                     ),
-                    text(if copied_all { "Copied" } else { "Copy all" }).size(13)
+                    text(if copied_all {
+                        tr!("Copied")
+                    } else {
+                        tr!("Copy all")
+                    })
+                    .size(13)
                 ]
                 .spacing(6)
                 .align_y(Alignment::Center)
@@ -3277,7 +3537,7 @@ impl App {
             button(
                 row![
                     icons::icon(icons::FOLDER, 15.0, t.text),
-                    text("Open folder").size(13)
+                    text(tr!("Open folder")).size(13)
                 ]
                 .spacing(6)
                 .align_y(Alignment::Center)
@@ -3305,9 +3565,11 @@ impl App {
                         self.name_edits.get(i).map(String::as_str).unwrap_or("")
                     )
                     .on_input(move |v| Message::RenameSpeaker(i, v))
+                    .size(13)
                     .style(theme::input(t))
                     .padding(7)
                     .width(Length::Fixed(150.0)),
+                    self.remember_button(i),
                 ]
                 .spacing(6)
                 .align_y(Alignment::Center)
@@ -3319,15 +3581,15 @@ impl App {
             .align_y(Alignment::Center)
             .wrap();
         let legend = row![
-            text("Speakers").size(12).color(t.muted),
+            text(tr!("Speakers")).size(12).color(t.muted),
             names,
-            button(text("Save names").size(12))
+            button(text(tr!("Save names")).size(12))
                 .padding([6, 10])
                 .style(theme::outline_btn(t))
                 .on_press(Message::SaveNames),
             icons::info_tip(
-                "Select text with the mouse, then Ctrl+C. The results are also saved as .txt, .srt, .vtt and .json \
-                 files: Open folder shows them.",
+                tr!("Select text with the mouse, then Ctrl+C. The results are also saved as .txt, .srt, .vtt and .json \
+                 files: Open folder shows them."),
                 t
             ),
         ]
@@ -3385,9 +3647,9 @@ impl App {
                         copy,
                         container(
                             text(if copied_here {
-                                "Copied"
+                                tr!("Copied")
                             } else {
-                                "Copy this line"
+                                tr!("Copy this line")
                             })
                             .size(12)
                             .color(t.text)
@@ -3404,8 +3666,8 @@ impl App {
         if tr.utterances.len() > self.shown {
             list = list.push(
                 button(
-                    text(format!(
-                        "Show more ({} left)",
+                    text(tr!(
+                        "Show more ({0} left)",
                         tr.utterances.len() - self.shown
                     ))
                     .size(13),
@@ -3458,8 +3720,8 @@ impl App {
                 .height(22)
                 .style(theme::rounded_fill(t.rule, 0.0))
                 .into(),
-            text("Showing").size(12).color(t.muted).into(),
-            choice("Original", None),
+            text(tr!("Showing")).size(12).color(t.muted).into(),
+            choice(tr!("Original"), None),
         ];
         for (i, language) in self.translations.iter().enumerate() {
             items.push(choice(language.label.as_str(), Some(i)));
@@ -3479,18 +3741,20 @@ impl App {
         let t = self.tokens;
         let ready = has_model && has_target;
         let label = if again {
-            "Translate again"
+            tr!("Translate again")
         } else {
-            "Translate"
+            tr!("Translate")
         };
         let button = button(text(label).size(13))
             .padding([7, 12])
             .style(theme::outline_btn(t))
             .on_press_maybe(ready.then_some(Message::Translate(id)));
         let why = if !has_model {
-            "The translation model is not downloaded yet. Open Settings and download it first."
+            tr!("The translation model is not downloaded yet. Open Settings and download it first.")
         } else if !has_target {
-            "Choose a language to translate to first. It has to differ from the language spoken."
+            tr!(
+                "Choose a language to translate to first. It has to differ from the language spoken."
+            )
         } else {
             return button.into();
         };
@@ -3518,7 +3782,7 @@ impl App {
         let mut r = row![
             combo_box(
                 &self.translate_box,
-                "Translate to... (type to search)",
+                tr!("Translate to... (type to search)"),
                 target.as_ref(),
                 Message::TranslateTarget,
             )
@@ -3529,11 +3793,11 @@ impl App {
             .input_style(theme::input(t))
             .menu_style(theme::search_menu(t)),
             self.translate_button(id, again, has_model, target.is_some()),
-            button(text("Import subtitles").size(13))
+            button(text(tr!("Import subtitles")).size(13))
                 .padding([7, 12])
                 .style(theme::outline_btn(t))
                 .on_press(Message::OpenImport(id)),
-            button(text("Export video").size(13))
+            button(text(tr!("Export video")).size(13))
                 .padding([7, 12])
                 .style(theme::outline_btn(t))
                 .on_press(Message::ExportVideo(id)),
@@ -3542,7 +3806,7 @@ impl App {
         .align_y(Alignment::Center);
         if self.reviewable.contains(&id) {
             r = r.push(
-                button(text("Review").size(13))
+                button(text(tr!("Review")).size(13))
                     .padding([7, 12])
                     .style(theme::outline_btn(t))
                     .on_press(Message::Go(Page::Review(id))),
@@ -3550,9 +3814,11 @@ impl App {
         }
         if !has_model {
             r = r.push(
-                text("Translating needs its AI model: download it in Settings.")
-                    .size(12)
-                    .color(t.muted),
+                text(tr!(
+                    "Translating needs its AI model: download it in Settings."
+                ))
+                .size(12)
+                .color(t.muted),
             );
         }
         if let Some(switch) = self.language_switch() {
@@ -3572,32 +3838,59 @@ impl App {
                 .style(theme::segment(t, self.settings.theme == value))
                 .on_press(Message::SetTheme(value.into()))
         };
+        let languages: Vec<LanguageChoiceUi> = std::iter::once(LanguageChoiceUi(None))
+            .chain(i18n::LANGUAGES.iter().map(|l| LanguageChoiceUi(Some(l))))
+            .collect();
+        let chosen = LanguageChoiceUi(
+            self.settings
+                .ui_language
+                .as_deref()
+                .and_then(|c| i18n::LANGUAGES.iter().find(|l| l.code == c)),
+        );
         let appearance = section(
             t,
-            "Appearance",
-            row![
-                seg("System", "system"),
-                seg("Light", "light"),
-                seg("Dark", "dark")
+            tr!("Appearance"),
+            column![
+                row![
+                    seg(tr!("System"), "system"),
+                    seg(tr!("Light"), "light"),
+                    seg(tr!("Dark"), "dark")
+                ]
+                .spacing(8),
+                row![
+                    text(tr!("Language"))
+                        .size(14)
+                        .color(t.text)
+                        .width(Length::Fill),
+                    pick_list(languages, Some(chosen), |c| Message::SetLanguage(
+                        c.0.map(|l| l.code)
+                    ))
+                    .text_size(13)
+                    .padding(8)
+                    .width(Length::Fixed(240.0))
+                    .style(theme::pick(t)),
+                ]
+                .spacing(12)
+                .align_y(Alignment::Center),
             ]
-            .spacing(8)
+            .spacing(14)
             .into(),
         );
 
         let out = self.output_dir();
         let folder = section(
             t,
-            "Results folder",
+            tr!("Results folder"),
             column![
                 text(clean_separators(&out.display().to_string()))
                     .size(13)
                     .color(t.muted),
                 row![
-                    button(text("Change...").size(13))
+                    button(text(tr!("Change...")).size(13))
                         .padding([7, 12])
                         .style(theme::outline_btn(t))
                         .on_press(Message::ChooseOutput),
-                    button(text("Use default").size(13))
+                    button(text(tr!("Use default")).size(13))
                         .padding([7, 12])
                         .style(theme::outline_btn(t))
                         .on_press_maybe(
@@ -3615,9 +3908,9 @@ impl App {
 
         let speakers_row = column![
             row![
-                text("Number of speakers").size(14).color(t.text).width(Length::Fill),
+                text(tr!("Number of speakers")).size(14).color(t.text).width(Length::Fill),
                 row((0..=6usize).map(|n| {
-                    button(text(if n == 0 { "Auto".to_string() } else { n.to_string() }).size(13))
+                    button(text(if n == 0 { tr!("Auto").to_string() } else { n.to_string() }).size(13))
                         .padding([6, 12])
                         .style(theme::segment(t, self.settings.num_speakers == n))
                         .on_press(Message::SetSpeakers(n))
@@ -3626,7 +3919,7 @@ impl App {
                 .spacing(6),
             ]
             .align_y(Alignment::Center),
-            text("Auto works out how many people are talking (1, 2, 3 or more). Choose a number only if Auto gets it wrong.")
+            text(tr!("Auto works out how many people are talking (1, 2, 3 or more). Choose a number only if Auto gets it wrong."))
                 .size(12)
                 .color(t.muted),
         ]
@@ -3634,10 +3927,12 @@ impl App {
         let cleanup_row = row![
             icons::icon(icons::SPARKLES, 18.0, t.accent),
             column![
-                text("Clean up text with AI").size(14).color(t.text),
-                text("Fixes misheard words and punctuation. Slower; needs the cleanup model.")
-                    .size(12)
-                    .color(t.muted)
+                text(tr!("Clean up text with AI")).size(14).color(t.text),
+                text(tr!(
+                    "Fixes misheard words and punctuation. Slower; needs the cleanup model."
+                ))
+                .size(12)
+                .color(t.muted)
             ]
             .spacing(2)
             .width(Length::Fill),
@@ -3647,7 +3942,7 @@ impl App {
         .spacing(12);
         let processing = section(
             t,
-            "Processing",
+            tr!("Processing"),
             column![speakers_row, cleanup_row].spacing(16).into(),
         );
 
@@ -3658,11 +3953,16 @@ impl App {
             processing,
             section(
                 t,
-                "Profiles",
+                tr!("Profiles"),
                 profiles_ui::view(&self.profiles, &self.settings, t).map(Message::Profiles)
             ),
             self.formats_section(),
-            self.models_section()
+            self.models_section(),
+            section(
+                t,
+                tr!("Cloud AI (OpenRouter)"),
+                cloud_ui::view(&self.cloud, &self.settings, t).map(Message::Cloud)
+            )
         ]
         .spacing(14)
         .padding([0, 22]);
@@ -3670,7 +3970,10 @@ impl App {
         container(
             column![
                 row![
-                    text("Settings").size(22).font(semibold()).color(t.text),
+                    text(tr!("Settings"))
+                        .size(22)
+                        .font(semibold())
+                        .color(t.text),
                     space::horizontal(),
                     button(icons::icon(icons::X, 16.0, t.text))
                         .padding(8)
@@ -3699,14 +4002,18 @@ impl App {
         let t = self.tokens;
         if let Some(p) = &self.ffmpeg_dl {
             let (label, frac) = if p.unpacking {
-                ("Unpacking ffmpeg...".to_string(), 1.0)
+                (tr!("Unpacking ffmpeg...").to_string(), 1.0)
             } else if p.total > 0 && p.done > 0 {
                 (
-                    format!("Downloading ffmpeg  {} / {}", human(p.done), human(p.total)),
+                    tr!(
+                        "Downloading ffmpeg  {0} / {1}",
+                        human(p.done),
+                        human(p.total)
+                    ),
                     p.done as f32 / p.total as f32,
                 )
             } else {
-                ("Connecting to the download server...".to_string(), 0.0)
+                (tr!("Connecting to the download server...").to_string(), 0.0)
             };
             return column![
                 row![
@@ -3726,12 +4033,9 @@ impl App {
         let mut col = column![].spacing(6);
         if let Some(e) = &self.ffmpeg_err {
             col = col.push(
-                text(format!(
-                    "The download did not work: {}",
-                    clean_separators(e)
-                ))
-                .size(12)
-                .color(t.bad),
+                text(tr!("The download did not work: {0}", clean_separators(e)))
+                    .size(12)
+                    .color(t.bad),
             );
         }
         match engine::tools::ffmpeg_download() {
@@ -3741,7 +4045,7 @@ impl App {
                         button(
                             row![
                                 icons::icon(icons::DOWNLOAD, 14.0, t.on_accent),
-                                text(format!("Download ffmpeg ({} MB)", tool.size_bytes / 1_000_000)).size(13)
+                                text(tr!("Download ffmpeg ({0} MB)", tool.size_bytes / 1_000_000)).size(13)
                             ]
                             .spacing(6)
                             .align_y(Alignment::Center)
@@ -3749,7 +4053,7 @@ impl App {
                         .padding([7, 12])
                         .style(theme::primary(t))
                         .on_press(Message::GetFfmpeg),
-                        text("One time, into ViPr's own folder. Nothing is installed on your computer. Waiting files are added afterwards.")
+                        text(tr!("One time, into ViPr's own folder. Nothing is installed on your computer. Waiting files are added afterwards."))
                             .size(12)
                             .color(t.muted)
                             .width(Length::Fill),
@@ -3760,7 +4064,7 @@ impl App {
             }
             None => {
                 col = col.push(
-                    text("Install ffmpeg with your package manager (for example `brew install ffmpeg` or `apt install ffmpeg`), or choose it in Settings > More formats. Then add the files again.")
+                    text(tr!("Install ffmpeg with your package manager (for example `brew install ffmpeg` or `apt install ffmpeg`), or choose it in Settings > More formats. Then add the files again."))
                         .size(12)
                         .color(t.muted),
                 );
@@ -3780,7 +4084,7 @@ impl App {
             Some(p) => row![
                 icons::icon(icons::CHECK, 16.0, t.ok),
                 column![
-                    text(if ours { "ffmpeg ready (downloaded by ViPr) - extra formats are on" } else { "ffmpeg found - extra formats are on" })
+                    text(if ours { tr!("ffmpeg ready (downloaded by ViPr) - extra formats are on") } else { tr!("ffmpeg found - extra formats are on") })
                         .size(13)
                         .color(t.ok),
                     text(clean_separators(&p.display().to_string()))
@@ -3789,7 +4093,7 @@ impl App {
                 ]
                 .spacing(2)
                 .width(Length::Fill),
-                button(text("Remove").size(13))
+                button(text(tr!("Remove")).size(13))
                     .padding([7, 12])
                     .style(theme::outline_btn(t))
                     .on_press_maybe(ours.then_some(Message::RemoveFfmpeg)),
@@ -3801,8 +4105,8 @@ impl App {
                 row![
                     icons::icon(icons::ALERT, 16.0, t.warn),
                     column![
-                        text("ffmpeg not found - only the built-in formats work").size(13).color(t.warn),
-                        text("ffmpeg adds AVI, WMV / WMA, FLV, MPEG-TS, MPG / VOB, 3GP, AMR, AC3 and more.").size(12).color(t.muted),
+                        text(tr!("ffmpeg not found - only the built-in formats work")).size(13).color(t.warn),
+                        text(tr!("ffmpeg adds AVI, WMV / WMA, FLV, MPEG-TS, MPG / VOB, 3GP, AMR, AC3 and more.")).size(12).color(t.muted),
                     ]
                     .spacing(2),
                 ]
@@ -3815,13 +4119,13 @@ impl App {
         };
         section(
             t,
-            "More formats",
+            tr!("More formats"),
             column![
-                text("Built in: MP4, M4V, MOV, MKV, WebM, 3GP, MP3, WAV, FLAC, OGG, Opus, M4A, AAC, AIFF, CAF").size(12).color(t.muted),
+                text(tr!("Built in: MP4, M4V, MOV, MKV, WebM, 3GP, MP3, WAV, FLAC, OGG, Opus, M4A, AAC, AIFF, CAF")).size(12).color(t.muted),
                 status,
                 row![
-                    button(text("Choose ffmpeg...").size(13)).padding([7, 12]).style(theme::outline_btn(t)).on_press(Message::ChooseFfmpeg),
-                    button(text("Search automatically").size(13))
+                    button(text(tr!("Choose ffmpeg...")).size(13)).padding([7, 12]).style(theme::outline_btn(t)).on_press(Message::ChooseFfmpeg),
+                    button(text(tr!("Search automatically")).size(13))
                         .padding([7, 12])
                         .style(theme::outline_btn(t))
                         .on_press_maybe(self.settings.ffmpeg_path.is_some().then_some(Message::ResetFfmpeg)),
@@ -3839,9 +4143,9 @@ impl App {
             Err(e) => {
                 return section(
                     t,
-                    "Models",
-                    text(format!(
-                        "The model list could not be loaded: {}",
+                    tr!("Models"),
+                    text(tr!(
+                        "The model list could not be loaded: {0}",
                         clean_separators(e)
                     ))
                     .color(t.bad)
@@ -3853,10 +4157,10 @@ impl App {
         let Some(det) = self.detection.as_ref() else {
             return section(
                 t,
-                "Models",
+                tr!("Models"),
                 row![
                     self.spinner(18.0, t.accent),
-                    text("Checking your hardware to pick the best models...")
+                    text(tr!("Checking your hardware to pick the best models..."))
                         .size(13)
                         .color(t.muted)
                 ]
@@ -3876,7 +4180,7 @@ impl App {
         let summary: Element<'_, Message> = if missing.is_empty() {
             row![
                 icons::icon(icons::CHECK, 16.0, t.ok),
-                text("All selected models are downloaded.")
+                text(tr!("All selected models are downloaded."))
                     .size(13)
                     .color(t.ok)
             ]
@@ -3885,8 +4189,8 @@ impl App {
             .into()
         } else {
             row![
-                text(format!(
-                    "{} of {} models still need downloading ({})",
+                text(tr!(
+                    "{0} of {1} models still need downloading ({2})",
                     missing.len(),
                     self.selected_entries().len(),
                     human(missing_bytes)
@@ -3897,7 +4201,7 @@ impl App {
                 button(
                     row![
                         icons::icon(icons::DOWNLOAD, 15.0, t.on_accent),
-                        text("Download all").size(13)
+                        text(tr!("Download all")).size(13)
                     ]
                     .spacing(6)
                     .align_y(Alignment::Center)
@@ -3916,7 +4220,7 @@ impl App {
         }
         // right after text cleanup, the last of the models above
         col = col.push(self.model_row(reg, Role::Translate, det));
-        section(t, "Models", col.into())
+        section(t, tr!("Models"), col.into())
     }
 
     fn model_row<'a>(
@@ -3939,7 +4243,7 @@ impl App {
                 0,
                 Choice {
                     id: String::new(),
-                    label: "Same as text cleanup".to_string(),
+                    label: tr!("Same as text cleanup").to_string(),
                 },
             );
         }
@@ -3952,6 +4256,7 @@ impl App {
 
         let mut right = column![
             pick_list(options, selected, move |c| Message::Pick(role, c))
+                .text_size(13)
                 .style(theme::pick(t))
                 .padding(9)
                 .width(Length::Fill)
@@ -3961,20 +4266,20 @@ impl App {
         if let Some(m) = entry {
             let f = fit(m, det);
             let (fit_text, fit_color) = match f {
-                Fit::Fits => ("Fits your GPU", t.ok),
-                Fit::Tight => ("Tight on your GPU", t.warn),
-                Fit::TooBig => ("Too big for your GPU", t.bad),
-                Fit::Unknown => ("GPU memory unknown", t.muted),
-                Fit::Unsupported => ("Not supported on this backend", t.bad),
+                Fit::Fits => (tr!("Fits your GPU"), t.ok),
+                Fit::Tight => (tr!("Tight on your GPU"), t.warn),
+                Fit::TooBig => (tr!("Too big for your GPU"), t.bad),
+                Fit::Unknown => (tr!("GPU memory unknown"), t.muted),
+                Fit::Unsupported => (tr!("Not supported on this backend"), t.bad),
             };
             let facts = if m.min_vram_mb > 0 {
-                format!(
-                    "{}  -  needs about {} of GPU memory",
+                tr!(
+                    "{0}  -  needs about {1} of GPU memory",
                     human(m.size_bytes),
                     human(m.min_vram_mb << 20)
                 )
             } else {
-                format!("{}  -  small, runs anywhere", human(m.size_bytes))
+                tr!("{0}  -  small, runs anywhere", human(m.size_bytes))
             };
             let status: Element<'a, Message> = if let Some(p) = self.downloading.get(&m.id) {
                 let pct = if p.total > 0 {
@@ -3985,7 +4290,7 @@ impl App {
                 if p.done == 0 {
                     row![
                         self.spinner(14.0, t.accent),
-                        text("Connecting to the download server...")
+                        text(tr!("Connecting to the download server..."))
                             .size(12)
                             .color(t.muted)
                     ]
@@ -4008,11 +4313,11 @@ impl App {
                 }
             } else if let Some(err) = self.errors.get(&m.id) {
                 row![
-                    text(format!("Download failed: {}", clean_separators(err)))
+                    text(tr!("Download failed: {0}", clean_separators(err)))
                         .size(12)
                         .color(t.bad)
                         .width(Length::Fill),
-                    button(text("Retry").size(12))
+                    button(text(tr!("Retry")).size(12))
                         .padding([6, 10])
                         .style(theme::outline_btn(t))
                         .on_press(Message::Download(m.id.clone())),
@@ -4024,20 +4329,22 @@ impl App {
                 match self.store.status(m) {
                     Status::Present => row![
                         icons::icon(icons::CHECK, 14.0, t.ok),
-                        text("Downloaded").size(12).color(t.ok)
+                        text(tr!("Downloaded")).size(12).color(t.ok)
                     ]
                     .spacing(6)
                     .align_y(Alignment::Center)
                     .into(),
-                    Status::LocalMissing => text("File not found").size(12).color(t.bad).into(),
+                    Status::LocalMissing => {
+                        text(tr!("File not found")).size(12).color(t.bad).into()
+                    }
                     st => {
                         let label = match st {
-                            Status::Partial(n) => format!("Resume ({} done)", human(n)),
-                            _ => format!("Download ({})", human(m.size_bytes)),
+                            Status::Partial(n) => tr!("Resume ({0} done)", human(n)),
+                            _ => tr!("Download ({0})", human(m.size_bytes)),
                         };
                         let blocked = matches!(f, Fit::TooBig | Fit::Unsupported);
                         row![
-                            text("Not downloaded").size(12).color(t.warn),
+                            text(tr!("Not downloaded")).size(12).color(t.warn),
                             space::horizontal(),
                             button(
                                 row![
@@ -4085,7 +4392,7 @@ impl App {
 fn semibold() -> Font {
     Font {
         weight: font::Weight::Semibold,
-        ..Font::DEFAULT
+        ..UI_FONT
     }
 }
 
@@ -4149,12 +4456,12 @@ fn translate_role(own_model_chosen: bool) -> Role {
 
 fn role_label(role: Role) -> &'static str {
     match role {
-        Role::Asr => "Speech to text",
-        Role::Vad => "Silence detection",
-        Role::DiarSegmentation => "Speaker segmentation",
-        Role::DiarEmbedding => "Speaker identity",
-        Role::Llm => "Text cleanup (AI)",
-        Role::Translate => "Translation",
+        Role::Asr => tr!("Speech to text"),
+        Role::Vad => tr!("Silence detection"),
+        Role::DiarSegmentation => tr!("Speaker segmentation"),
+        Role::DiarEmbedding => tr!("Speaker identity"),
+        Role::Llm => tr!("Text cleanup (AI)"),
+        Role::Translate => tr!("Translation"),
     }
 }
 
@@ -4162,11 +4469,11 @@ fn human(bytes: u64) -> String {
     const MB: f64 = 1024.0 * 1024.0;
     let mb = bytes as f64 / MB;
     if mb >= 1024.0 {
-        format!("{:.1} GB", mb / 1024.0)
+        tr!("{0:.1} GB", mb / 1024.0)
     } else if mb >= 1.0 {
-        format!("{mb:.0} MB")
+        tr!("{mb:.0} MB")
     } else {
-        format!("{} KB", bytes / 1024)
+        tr!("{0} KB", bytes / 1024)
     }
 }
 
@@ -4182,8 +4489,8 @@ struct Usage {
 impl Usage {
     /// One line: "CPU 34%  -  RAM 6.1 / 16 GB  -  GPU 78%  -  VRAM 1.4 / 4.0 GB".
     fn summary(&self) -> String {
-        let mut s = format!(
-            "CPU {:.0}%  -  RAM {} / {}",
+        let mut s = tr!(
+            "CPU {0:.0}%  -  RAM {1} / {2}",
             self.cpu,
             human(self.ram_used),
             human(self.ram_total)
@@ -4193,8 +4500,8 @@ impl Usage {
             self.gpu.vram_used_mb,
             self.gpu.vram_total_mb,
         ) {
-            s.push_str(&format!(
-                "  -  GPU {g}%  -  VRAM {} / {}",
+            s.push_str(&tr!(
+                "  -  GPU {g}%  -  VRAM {0} / {1}",
                 human(used << 20),
                 human(total << 20)
             ));
@@ -4319,9 +4626,9 @@ async fn check_files(files: Vec<PathBuf>) -> Vec<(PathBuf, engine::audio::Probe)
             .into_iter()
             .map(|f| {
                 let verdict = if f.is_dir() {
-                    engine::audio::Probe::Invalid("is a folder, not a file".into())
+                    engine::audio::Probe::Invalid(tr!("is a folder, not a file").into())
                 } else if !has_media_extension(&f) {
-                    engine::audio::Probe::Invalid("is not a video or audio file".into())
+                    engine::audio::Probe::Invalid(tr!("is not a video or audio file").into())
                 } else {
                     engine::audio::probe_media(&f)
                 };
@@ -4418,13 +4725,12 @@ fn ffmpeg_stream() -> impl Stream<Item = FfmpegEvent> {
     })
 }
 
-/// A tick every 70 ms for spinner animation; the thread ends when the subscription is dropped.
 /// A rough figure on purpose: the estimate moves around, and a clock counting in seconds would jitter with it.
 fn time_left(seconds: u64) -> String {
     match seconds {
-        0..=59 => "less than a minute left".to_string(),
-        60..=119 => "about a minute left".to_string(),
-        _ => format!("about {} minutes left", (seconds + 30) / 60),
+        0..=59 => tr!("less than a minute left").to_string(),
+        60..=119 => tr!("about a minute left").to_string(),
+        _ => tr!("about {0} minutes left", (seconds + 30) / 60),
     }
 }
 
@@ -4434,10 +4740,11 @@ fn step_share(fraction: f32) -> String {
     if percent.is_empty() {
         percent
     } else {
-        format!("{percent} of this step")
+        tr!("{percent} of this step")
     }
 }
 
+/// A tick every 33 ms for spinner animation; the thread ends when the subscription is dropped.
 fn tick_stream() -> impl Stream<Item = ()> {
     iced::stream::channel(2, async |mut out: mpsc::Sender<()>| {
         let (tx, mut rx) = mpsc::unbounded::<()>();
@@ -4460,8 +4767,8 @@ fn tick_stream() -> impl Stream<Item = ()> {
 
 async fn pick_files() -> Vec<PathBuf> {
     rfd::AsyncFileDialog::new()
-        .set_title("Add videos or audio")
-        .add_filter("Video / audio", MEDIA_EXTENSIONS)
+        .set_title(tr!("Add videos or audio"))
+        .add_filter(tr!("Video / audio"), MEDIA_EXTENSIONS)
         .pick_files()
         .await
         .map(|files| files.into_iter().map(|f| f.path().to_path_buf()).collect())
@@ -4469,7 +4776,7 @@ async fn pick_files() -> Vec<PathBuf> {
 }
 
 async fn pick_ffmpeg() -> Option<PathBuf> {
-    let mut dialog = rfd::AsyncFileDialog::new().set_title("Choose ffmpeg");
+    let mut dialog = rfd::AsyncFileDialog::new().set_title(tr!("Choose ffmpeg"));
     if cfg!(windows) {
         dialog = dialog.add_filter("ffmpeg", &["exe"]);
     }
@@ -4478,12 +4785,12 @@ async fn pick_ffmpeg() -> Option<PathBuf> {
 
 /// A result folder, or the `<stem>.json` inside one.
 async fn pick_result(folder: bool) -> Option<PathBuf> {
-    let dialog = rfd::AsyncFileDialog::new().set_title("Open a saved result");
+    let dialog = rfd::AsyncFileDialog::new().set_title(tr!("Open a saved result"));
     let picked = if folder {
         dialog.pick_folder().await
     } else {
         dialog
-            .add_filter("ViPr result", &["json"])
+            .add_filter(tr!("ViPr result"), &["json"])
             .pick_file()
             .await
     };
@@ -4492,9 +4799,9 @@ async fn pick_result(folder: bool) -> Option<PathBuf> {
 
 async fn pick_media(name: String) -> Option<PathBuf> {
     rfd::AsyncFileDialog::new()
-        .set_title(format!("Locate {name}"))
-        .add_filter("Video / audio", MEDIA_EXTENSIONS)
-        .add_filter("All files", &["*"])
+        .set_title(tr!("Locate {name}"))
+        .add_filter(tr!("Video / audio"), MEDIA_EXTENSIONS)
+        .add_filter(tr!("All files"), &["*"])
         .pick_file()
         .await
         .map(|f| f.path().to_path_buf())
@@ -4502,7 +4809,7 @@ async fn pick_media(name: String) -> Option<PathBuf> {
 
 async fn pick_folder() -> Option<PathBuf> {
     rfd::AsyncFileDialog::new()
-        .set_title("Choose the results folder")
+        .set_title(tr!("Choose the results folder"))
         .pick_folder()
         .await
         .map(|f| f.path().to_path_buf())
@@ -4527,7 +4834,7 @@ fn job_stream(input: pipeline::JobInput) -> impl Stream<Item = pipeline::Event> 
                 }
                 Err(_) => {
                     let _ = tx2.unbounded_send(pipeline::Event::Failed(
-                        "Internal error while processing this file.".into(),
+                        tr!("Internal error while processing this file.").into(),
                     ));
                 }
             }

@@ -359,6 +359,11 @@ pub fn backups_dir(project_file: &Path) -> PathBuf {
     sibling(project_file, "backups")
 }
 
+/// `<project>.voices`, the project's known voices (`voices::VoiceLibrary`).
+pub fn voices_dir(project_file: &Path) -> PathBuf {
+    sibling(project_file, "voices")
+}
+
 /// The autosaved copies of a project, oldest first.
 pub fn backups(project_file: &Path) -> Vec<PathBuf> {
     let Ok(read) = std::fs::read_dir(backups_dir(project_file)) else {

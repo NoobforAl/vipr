@@ -19,11 +19,10 @@ use engine::project::{
 use engine::subtitles::{self, Cue};
 use iced::keyboard::key::Named;
 use iced::keyboard::{Key, Modifiers};
-use iced::widget::{
-    Column, Id, column, container, operation, row, scrollable, space, text, text_editor,
-};
+use iced::widget::{Column, Id, operation, scrollable, space, text_editor};
 use iced::{Alignment, Color, Element, Length, Task};
 
+use crate::i18n::{column, container, row, text, tr};
 use crate::icons;
 use crate::import_ui::{clean_action, clock, content_text, on_thread, truncate_chars};
 use crate::out::{JobRef, Out, Page};
@@ -341,7 +340,7 @@ fn output_lang(file: &CompareFile) -> Option<&str> {
 fn mark_rtl_lines(cues: &[Cue]) -> Vec<Cue> {
     let mark = |line: &str| {
         if lang::is_rtl_text(line) && !line.starts_with('\u{200F}') {
-            format!("\u{200F}{line}")
+            tr!("\u{200F}{line}")
         } else {
             line.to_string()
         }
@@ -649,7 +648,7 @@ pub fn update(state: &mut State, msg: Msg) -> (Task<Msg>, Out) {
                     }
                     state.write_error = None;
                 }
-                Err(e) => state.write_error = Some(format!("Could not save: {e}")),
+                Err(e) => state.write_error = Some(tr!("Could not save: {e}")),
             }
         }
         Msg::Flushed(result) => return (Task::none(), notice_on_error(result)),
@@ -669,7 +668,7 @@ pub fn update(state: &mut State, msg: Msg) -> (Task<Msg>, Out) {
 fn notice_on_error(result: Result<(), String>) -> Out {
     match result {
         Ok(()) => Out::None,
-        Err(e) => Out::Notice(format!("Could not save the review: {e}")),
+        Err(e) => Out::Notice(tr!("Could not save the review: {e}")),
     }
 }
 
@@ -735,7 +734,7 @@ fn request_save(state: &mut State) {
     let undecided = table.undecided();
     if undecided > 0 {
         table.reduce(Action::SetFilter(Filter::Undecided));
-        state.error = Some(format!(
+        state.error = Some(tr!(
             "Rows with no pick yet: {undecided}. Choose one for each, or use a side for all of them."
         ));
         return;
@@ -761,7 +760,7 @@ fn write_next(state: &mut State) -> Task<Msg> {
                 outputs = Some((state.revision, reviewed.cues.len(), reviewed.dropped));
             }
             Err(ids) => {
-                state.error = Some(format!("Rows with no pick yet: {}.", ids.len()));
+                state.error = Some(tr!("Rows with no pick yet: {0}.", ids.len()));
             }
         }
     }
@@ -793,9 +792,9 @@ pub fn key(state: &State, key: &Key, mods: Modifiers) -> Option<Msg> {
 
 fn source_label(source: &CompareSource) -> String {
     let label = match source {
-        CompareSource::Transcript => "Transcript".to_string(),
-        CompareSource::Translation { lang } => format!("Translation ({lang})"),
-        CompareSource::Import { slug } => format!("Import ({slug})"),
+        CompareSource::Transcript => tr!("Transcript").to_string(),
+        CompareSource::Translation { lang } => tr!("Translation ({lang})"),
+        CompareSource::Import { slug } => tr!("Import ({slug})"),
     };
     lang::clean_separators(&label)
 }
@@ -803,13 +802,13 @@ fn source_label(source: &CompareSource) -> String {
 /// What the AI did with a row, for its chip. Empty when there is nothing to say.
 fn ai_label(ai: &AiPick) -> &'static str {
     match (ai.status, ai.choice) {
-        (AiStatus::Identical, _) => "Same text",
-        (AiStatus::OneSided, _) => "One side only",
-        (AiStatus::Failed, _) => "AI could not decide",
-        (AiStatus::Pending, _) => "Not judged",
-        (_, Some(AiChoice::A)) => "AI pick: A",
-        (_, Some(AiChoice::B)) => "AI pick: B",
-        (_, Some(AiChoice::Merged)) => "AI pick: merged",
+        (AiStatus::Identical, _) => tr!("Same text"),
+        (AiStatus::OneSided, _) => tr!("One side only"),
+        (AiStatus::Failed, _) => tr!("AI could not decide"),
+        (AiStatus::Pending, _) => tr!("Not judged"),
+        (_, Some(AiChoice::A)) => tr!("AI pick: A"),
+        (_, Some(AiChoice::B)) => tr!("AI pick: B"),
+        (_, Some(AiChoice::Merged)) => tr!("AI pick: merged"),
         (_, None) => "",
     }
 }
@@ -833,9 +832,9 @@ pub fn view(state: &State, t: Tokens) -> Element<'_, Msg> {
         .width(Length::Fill)
         .height(Length::Fill)
         .into(),
-        (Load::Missing, _) => message("This result has no comparison yet.".into(), t.muted),
-        (Load::Failed(e), _) => message(format!("Could not open the comparison: {e}"), t.bad),
-        _ => message("Loading…".into(), t.muted),
+        (Load::Missing, _) => message(tr!("This result has no comparison yet.").into(), t.muted),
+        (Load::Failed(e), _) => message(tr!("Could not open the comparison: {e}"), t.bad),
+        _ => message(tr!("Loading…").into(), t.muted),
     }
 }
 
@@ -843,7 +842,7 @@ fn back_button<'a>(t: Tokens) -> Element<'a, Msg> {
     button(
         row![
             icons::icon(icons::ARROW_LEFT, 16.0, t.text),
-            text("Back").size(13)
+            text(tr!("Back")).size(13)
         ]
         .spacing(6)
         .align_y(Alignment::Center),
@@ -866,26 +865,26 @@ fn table_view<'a>(state: &'a State, table: &'a Table, t: Tokens) -> Element<'a, 
             .on_press(Msg::SetFilter(filter))
     };
     let mut head = row![
-        text("Review").size(18).color(t.text),
-        text(format!("{} rows", table.file.rows.len()))
+        text(tr!("Review")).size(18).color(t.text),
+        text(tr!("{0} rows", table.file.rows.len()))
             .size(13)
             .color(t.muted),
         space::horizontal(),
-        seg("All", Filter::All),
-        seg("Different", Filter::Differ),
-        seg("Undecided", Filter::Undecided),
+        seg(tr!("All"), Filter::All),
+        seg(tr!("Different"), Filter::Differ),
+        seg(tr!("Undecided"), Filter::Undecided),
     ]
     .spacing(10)
     .align_y(Alignment::Center);
     if undecided > 0 {
         head = head.push(
-            button(text("Use A for undecided").size(13))
+            button(text(tr!("Use A for undecided")).size(13))
                 .padding([6, 12])
                 .style(theme::outline_btn(t))
                 .on_press(Msg::FillUndecided(Side::A)),
         );
         head = head.push(
-            button(text("Use B for undecided").size(13))
+            button(text(tr!("Use B for undecided")).size(13))
                 .padding([6, 12])
                 .style(theme::outline_btn(t))
                 .on_press(Msg::FillUndecided(Side::B)),
@@ -899,18 +898,18 @@ fn table_view<'a>(state: &'a State, table: &'a Table, t: Tokens) -> Element<'a, 
         rows = rows.push(row_view(r, &a_label, &b_label, state.editing.as_ref(), t));
     }
     if table.visible_count() == 0 {
-        rows = rows.push(text("No rows here.").size(13).color(t.muted));
+        rows = rows.push(text(tr!("No rows here.")).size(13).color(t.muted));
     }
 
     let pager = row![
-        button(text("Previous").size(13))
+        button(text(tr!("Previous")).size(13))
             .padding([6, 12])
             .style(theme::outline_btn(t))
             .on_press_maybe((table.page > 0).then_some(Msg::PrevPage)),
-        text(format!("Page {} of {}", table.page + 1, table.page_count()))
+        text(tr!("Page {0} of {1}", table.page + 1, table.page_count()))
             .size(13)
             .color(t.muted),
-        button(text("Next").size(13))
+        button(text(tr!("Next")).size(13))
             .padding([6, 12])
             .style(theme::outline_btn(t))
             .on_press_maybe((table.page + 1 < table.page_count()).then_some(Msg::NextPage)),
@@ -919,7 +918,7 @@ fn table_view<'a>(state: &'a State, table: &'a Table, t: Tokens) -> Element<'a, 
         button(
             row![
                 icons::icon(icons::DOWNLOAD, 15.0, t.on_accent),
-                text("Save reviewed files").size(13)
+                text(tr!("Save reviewed files")).size(13)
             ]
             .spacing(6)
             .align_y(Alignment::Center),
@@ -956,12 +955,12 @@ fn status_view<'a>(state: &'a State, undecided: usize, t: Tokens) -> Element<'a,
         Some((revision, cues, dropped)) if revision == state.revision => {
             let dropped = match dropped {
                 0 => String::new(),
-                n => format!(", {n} left out"),
+                n => tr!(", {n} left out"),
             };
-            (format!("Saved {cues} lines{dropped}"), t.ok)
+            (tr!("Saved {cues} lines{dropped}"), t.ok)
         }
-        _ if undecided > 0 => (format!("{undecided} undecided"), t.warn),
-        _ => ("Not saved yet".to_string(), t.muted),
+        _ if undecided > 0 => (tr!("{undecided} undecided"), t.warn),
+        _ => (tr!("Not saved yet").to_string(), t.muted),
     };
     text(line).size(13).color(color).into()
 }
@@ -990,7 +989,7 @@ fn row_view<'a>(
     }
     if r.user.is_some() {
         head = head.push(
-            container(text("Your pick").size(11).color(t.ok))
+            container(text(tr!("Your pick")).size(11).color(t.ok))
                 .padding([2, 8])
                 .style(theme::chip(t.ok)),
         );
@@ -998,18 +997,18 @@ fn row_view<'a>(
     head = head.push(space::horizontal());
     if r.user.is_some() {
         let label = if r.ai.choice.is_some() {
-            "Use AI pick"
+            tr!("Use AI pick")
         } else {
-            "Clear"
+            tr!("Clear")
         };
         head = head.push(small_button(label, Msg::Clear(id), t));
     }
-    head = head.push(small_button("Edit", Msg::EditStart(id), t));
+    head = head.push(small_button(tr!("Edit"), Msg::EditStart(id), t));
     head = head.push(
         button(
             row![
                 icons::icon(icons::PLAY, 13.0, t.text),
-                text("Play this moment").size(13)
+                text(tr!("Play this moment")).size(13)
             ]
             .spacing(6)
             .align_y(Alignment::Center),
@@ -1041,7 +1040,7 @@ fn row_view<'a>(
 
     if let Some(merged) = merged_text(r) {
         col = col.push(side_button(
-            "AI merged",
+            tr!("AI merged"),
             Some(merged),
             current == Some(Shown::Merged),
             Msg::Choose(id, UserPick::Merged),
@@ -1050,7 +1049,7 @@ fn row_view<'a>(
     }
     if let Some(UserPick::Edited { text: edited }) = &r.user {
         let body = if edited.is_empty() {
-            text("This line is left out of the saved files.")
+            text(tr!("This line is left out of the saved files."))
                 .size(13)
                 .color(t.muted)
                 .into()
@@ -1058,7 +1057,7 @@ fn row_view<'a>(
             content_text(edited, 14.0, t.text)
         };
         col = col.push(
-            container(column![text("Your edit").size(11).color(t.ok), body].spacing(4))
+            container(column![text(tr!("Your edit")).size(11).color(t.ok), body].spacing(4))
                 .padding(10)
                 .width(Length::Fill)
                 .style(theme::chip(t.ok)),
@@ -1069,7 +1068,7 @@ fn row_view<'a>(
         let note = truncate_chars(&r.ai.reason, MAX_REASON_CHARS);
         col = col.push(
             row![
-                text("AI hint, may be wrong:").size(12).color(t.faint),
+                text(tr!("AI hint, may be wrong:")).size(12).color(t.faint),
                 content_text(&note, 12.0, t.muted)
             ]
             .spacing(8),
@@ -1093,15 +1092,15 @@ fn edit_view(editing: &Editing, t: Tokens) -> Element<'_, Msg> {
             .size(14)
             .padding(8)
             .height(Length::Fixed(84.0)),
-        text("Leave empty to remove this line. On right-to-left lines the cursor and selection can appear on the wrong side.")
+        text(tr!("Leave empty to remove this line. On right-to-left lines the cursor and selection can appear on the wrong side."))
             .size(11)
             .color(t.faint),
         row![
-            button(text("Keep edit").size(12))
+            button(text(tr!("Keep edit")).size(12))
                 .padding([5, 10])
                 .style(theme::primary(t))
                 .on_press(Msg::EditCommit),
-            button(text("Cancel").size(12))
+            button(text(tr!("Cancel")).size(12))
                 .padding([5, 10])
                 .style(theme::outline_btn(t))
                 .on_press(Msg::EditCancel),
@@ -1130,7 +1129,7 @@ fn side_button<'a>(
 ) -> Element<'a, Msg> {
     let content: Element<'a, Msg> = match body {
         Some(body) => content_text(body, 14.0, t.text),
-        None => text("No text here").size(13).color(t.faint).into(),
+        None => text(tr!("No text here")).size(13).color(t.faint).into(),
     };
     button(column![text(label.to_string()).size(11).color(t.muted), content].spacing(4))
         .padding(10)

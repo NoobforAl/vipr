@@ -17,10 +17,12 @@ use std::time::{Duration, Instant};
 
 use crate::kbutton::button;
 use engine::history::{Entry, HistoryLog, Kind, Undo};
+use engine::voices::VoiceLibrary;
 use engine::workspace::{self, ResultRef, Workspace};
-use iced::widget::{column, container, pick_list, row, scrollable, text, text_input};
+use iced::widget::{pick_list, scrollable, text_input};
 use iced::{Alignment, Element, Length, Task};
 
+use crate::i18n::{column, container, row, text, tr, trn};
 use crate::theme::{self, Tokens};
 use crate::{App, Job, JobState, Message, export_ui, icons, import_ui, jobs, saver, semibold};
 
@@ -53,15 +55,11 @@ impl Open {
     /// For the title bar: the project's name, `•` while it has unsaved changes.
     pub fn title(&self) -> String {
         let name = if self.temporary() {
-            "Unsaved project".to_string()
+            tr!("Unsaved project").to_string()
         } else {
             file_stem(&self.path)
         };
-        if self.dirty {
-            format!("{name} •")
-        } else {
-            name
-        }
+        if self.dirty { tr!("{name} •") } else { name }
     }
 }
 
@@ -92,6 +90,10 @@ pub struct State {
     renaming: Option<u64>,
     /// `None`: `workspace::temporary_root()`. Tests point it elsewhere.
     temp_root: Option<PathBuf>,
+    /// The known voices of the open project as last read, and the project file they belong to.
+    voices: Option<(PathBuf, VoiceLibrary)>,
+    /// The known voice whose name is being edited, and the name typed so far.
+    voice_edit: Option<(u64, String)>,
 }
 
 impl State {
@@ -137,6 +139,12 @@ pub enum Msg {
     AnswerSave,
     AnswerDiscard,
     AnswerCancel,
+    /// Known voices: start renaming one, the name typed, save it, stop, or forget the voice.
+    VoiceRename(u64),
+    VoiceTyped(String),
+    VoiceRenameSave,
+    VoiceRenameCancel,
+    VoiceForget(u64),
 }
 
 /// A recent project in the Open list.
@@ -222,10 +230,10 @@ fn load_clips(project: Option<PathBuf>, data: Workspace, clips: Vec<u64>) -> Vec
 fn ago(t: u64) -> String {
     let s = workspace::now().saturating_sub(t);
     match s {
-        0..60 => "just now".to_string(),
-        60..3600 => format!("{} min ago", s / 60),
-        3600..86_400 => format!("{} h ago", s / 3600),
-        _ => format!("{} days ago", s / 86_400),
+        0..60 => tr!("just now").to_string(),
+        60..3600 => tr!("{0} min ago", s / 60),
+        3600..86_400 => tr!("{0} h ago", s / 3600),
+        _ => tr!("{0} days ago", s / 86_400),
     }
 }
 
@@ -234,8 +242,8 @@ fn metrics_text(e: &Entry) -> String {
     let m = |k: &str| e.metrics.get(k).copied();
     match e.kind {
         Kind::Transcribed => match (m("audio_seconds"), m("elapsed_seconds")) {
-            (Some(audio), Some(took)) if took > 0.0 => format!(
-                "{} of sound in {}, {:.0}× real time",
+            (Some(audio), Some(took)) if took > 0.0 => tr!(
+                "{0} of sound in {1}, {2:.0}× real time",
                 crate::mmss(audio as u64),
                 crate::mmss(took as u64),
                 audio / took
@@ -248,23 +256,24 @@ fn metrics_text(e: &Entry) -> String {
                 parts.push(crate::human(b as u64));
             }
             if let Some(c) = m("cues") {
-                parts.push(format!("{c:.0} lines"));
+                parts.push(tr!("{c:.0} lines"));
             }
             if let Some(took) = m("elapsed_seconds") {
-                parts.push(format!("in {}", crate::mmss(took as u64)));
+                parts.push(tr!("in {0}", crate::mmss(took as u64)));
             }
             parts.join(", ")
         }
         Kind::MarksChanged => match m("marks") {
-            Some(n) => format!("{n:.0} mark{}", if n == 1.0 { "" } else { "s" }),
+            Some(n) => trn!(n as u64, "{n} mark", "{n} marks"),
             None => String::new(),
         },
         Kind::CutsChanged => match (m("cuts"), m("cut_seconds")) {
-            (Some(0.0), _) => "no cuts".to_string(),
-            (Some(n), Some(left_out)) => format!(
-                "{n:.0} cut{}, {} left out",
-                if n == 1.0 { "" } else { "s" },
-                crate::mmss(left_out as u64)
+            (Some(0.0), _) => tr!("no cuts").to_string(),
+            (Some(n), Some(left_out)) => trn!(
+                n as u64,
+                "{n} cut, {left} left out",
+                "{n} cuts, {left} left out",
+                left = crate::mmss(left_out as u64)
             ),
             _ => String::new(),
         },
@@ -288,7 +297,7 @@ impl App {
         if let Ok(read) = std::fs::read_dir(&root) {
             let kept: HashSet<&Path> = found.iter().map(|(p, _)| p.as_path()).collect();
             for e in read.flatten() {
-                let file = e.path().join(format!("untitled.{}", workspace::EXTENSION));
+                let file = e.path().join(format!("untitled.{0}", workspace::EXTENSION));
                 if !kept.contains(file.as_path()) {
                     let _ = workspace::remove_temporary(&file, &root);
                 }
@@ -367,9 +376,9 @@ impl App {
             return;
         }
         let what = if added.len() == 1 {
-            "Add a recording".to_string()
+            tr!("Add a recording").to_string()
         } else {
-            format!("Add {} recordings", added.len())
+            tr!("Add {0} recordings", added.len())
         };
         self.ws_snapshot(&what);
         for id in added {
@@ -419,7 +428,7 @@ impl App {
         let Some(clip) = job.clip else {
             return;
         };
-        self.ws_snapshot("Remove a recording");
+        self.ws_snapshot(tr!("Remove a recording"));
         if self.ws_open().data.remove_clip(clip) {
             self.ws_log(Entry::new(Kind::ClipRemoved, job.name()).clip(clip));
             self.ws_persist();
@@ -430,7 +439,7 @@ impl App {
         let Some(clip) = self.ws_clip_of(job) else {
             return;
         };
-        self.ws_snapshot("Find a recording");
+        self.ws_snapshot(tr!("Find a recording"));
         if self.ws_open().data.relink(clip, media) {
             self.ws_log(Entry::new(Kind::ClipRelinked, crate::file_name(media)).clip(clip));
             self.ws_persist();
@@ -527,10 +536,11 @@ impl App {
                         job.media_missing = true;
                         job.state = JobState::Failed;
                         job.error = Some(
-                            "The recording is not where it was. Find it to transcribe it.".into(),
+                            tr!("The recording is not where it was. Find it to transcribe it.")
+                                .into(),
                         );
                     } else if let Some(Err(e)) = other {
-                        job.notes.push(format!(
+                        job.notes.push(tr!(
                             "Its earlier results could not be read ({e}), so it runs again."
                         ));
                     }
@@ -618,9 +628,10 @@ impl App {
     fn ws_save_to(&mut self, path: PathBuf) -> Result<(), String> {
         let root = self.workspace.root();
         if workspace::is_inside(&path, &root) {
-            return Err(
-                "that folder is where ViPr keeps unsaved projects. Choose another place.".into(),
-            );
+            return Err(tr!(
+                "that folder is where ViPr keeps unsaved projects. Choose another place."
+            )
+            .into());
         }
         let Some(open) = self.workspace.open.as_mut() else {
             return Ok(());
@@ -635,6 +646,14 @@ impl App {
         open.data = data;
         if path != old {
             let _ = open.log.move_to(&workspace::history_path(&path));
+            // the known voices go with the project; a library already at the new place is left alone
+            if !was_temporary
+                && let Ok(voices) = VoiceLibrary::load(&old)
+                && !voices.voices.is_empty()
+                && !VoiceLibrary::path(&path).exists()
+            {
+                let _ = voices.save(&path);
+            }
             open.path = path.clone();
             open.temporary = false;
             if was_temporary {
@@ -647,11 +666,73 @@ impl App {
         Ok(())
     }
 
+    /// Reads the open project's known voices again (after opening, saving or remembering one). An unsaved project
+    /// has none.
+    pub(crate) fn ws_reload_voices(&mut self) {
+        self.workspace.voice_edit = None;
+        self.workspace.voices = self
+            .workspace
+            .open
+            .as_ref()
+            .filter(|o| !o.temporary())
+            .map(|o| {
+                let library = VoiceLibrary::load(&o.path).unwrap_or_default();
+                (o.path.clone(), library)
+            });
+    }
+
+    /// Changes the known voices with `change`, saves them, and says so if that fails.
+    fn ws_change_voices(&mut self, change: impl FnOnce(&mut VoiceLibrary) -> bool) {
+        let Some((path, library)) = self.workspace.voices.as_mut() else {
+            return;
+        };
+        if change(library)
+            && let Err(e) = library.save(path)
+        {
+            let message = tr!("The known voices could not be saved: {e}");
+            self.alert(&message);
+        }
+        self.workspace.voice_edit = None;
+    }
+
     pub(crate) fn ws_update(&mut self, msg: Msg) -> Task<Message> {
         match msg {
+            Msg::VoiceRename(id) => {
+                let name = self
+                    .workspace
+                    .voices
+                    .as_ref()
+                    .and_then(|(_, l)| l.voices.iter().find(|v| v.id == id))
+                    .map(|v| v.name.clone())
+                    .unwrap_or_default();
+                self.workspace.voice_edit = Some((id, name));
+                Task::none()
+            }
+            Msg::VoiceTyped(typed) => {
+                if let Some((_, name)) = self.workspace.voice_edit.as_mut() {
+                    *name = crate::clean_separators(&typed);
+                }
+                Task::none()
+            }
+            Msg::VoiceRenameSave => {
+                if let Some((id, name)) = self.workspace.voice_edit.clone() {
+                    self.ws_change_voices(|l| l.rename(id, &name));
+                }
+                Task::none()
+            }
+            Msg::VoiceRenameCancel => {
+                self.workspace.voice_edit = None;
+                Task::none()
+            }
+            Msg::VoiceForget(id) => {
+                self.ws_change_voices(|l| l.forget(id));
+                Task::none()
+            }
             Msg::New => {
                 if self.running.is_some() {
-                    self.tell("Finish or cancel the transcription that is running first.");
+                    self.tell(tr!(
+                        "Finish or cancel the transcription that is running first."
+                    ));
                 } else if !self.ws_ask_first(After::New) {
                     return self.ws_continue(After::New);
                 }
@@ -662,7 +743,9 @@ impl App {
             Msg::Picked(None) => Task::none(),
             Msg::Picked(Some(path)) => {
                 if self.running.is_some() {
-                    self.tell("Finish or cancel the transcription that is running first.");
+                    self.tell(tr!(
+                        "Finish or cancel the transcription that is running first."
+                    ));
                     return Task::none();
                 }
                 if self.workspace.open.as_ref().is_some_and(|o| o.path == path) {
@@ -674,7 +757,7 @@ impl App {
                 self.ws_continue(After::Open(path))
             }
             Msg::Loaded(Err(e)) => {
-                self.alert(&format!("That project could not be opened: {e}"));
+                self.alert(&tr!("That project could not be opened: {e}"));
                 Task::none()
             }
             Msg::Loaded(Ok((path, data))) => {
@@ -702,6 +785,7 @@ impl App {
                     self.ws_add_recent(&path);
                 }
                 self.ws_log(Entry::new(Kind::Opened, file_stem(&path)));
+                self.ws_reload_voices();
                 self.page = crate::Page::Home;
                 self.ws_sync_jobs()
             }
@@ -717,7 +801,7 @@ impl App {
                 Some(open) => {
                     let path = open.path.clone();
                     if let Err(e) = self.ws_save_to(path) {
-                        self.alert(&format!("The project could not be saved: {e}"));
+                        self.alert(&tr!("The project could not be saved: {e}"));
                     }
                     Task::none()
                 }
@@ -725,7 +809,7 @@ impl App {
             Msg::SaveAs => {
                 let open = self.ws_open();
                 let name = if open.temporary() {
-                    "Project".to_string()
+                    tr!("Project").to_string()
                 } else {
                     file_stem(&open.path)
                 };
@@ -746,9 +830,10 @@ impl App {
                     PathBuf::from(p)
                 };
                 if let Err(e) = self.ws_save_to(path) {
-                    self.alert(&format!("The project could not be saved: {e}"));
+                    self.alert(&tr!("The project could not be saved: {e}"));
                     return Task::none();
                 }
+                self.ws_reload_voices();
                 match self.workspace.asking.take() {
                     Some(after) => self.ws_continue(after),
                     None => Task::none(),
@@ -768,7 +853,7 @@ impl App {
                 let Some(clip) = self.ws_clip_of(job) else {
                     return Task::none();
                 };
-                self.ws_snapshot("Change the order");
+                self.ws_snapshot(tr!("Change the order"));
                 if self.ws_open().data.move_clip(clip, by) {
                     self.ws_log(Entry::new(Kind::Reordered, "").clip(clip));
                     self.ws_persist();
@@ -801,13 +886,13 @@ impl App {
                 let open = self.ws_open();
                 let n = open.data.sequences.len() + 1;
                 let clips: Vec<u64> = open.data.clips.iter().map(|c| c.id).collect();
-                self.ws_snapshot("New combination");
+                self.ws_snapshot(tr!("New combination"));
                 let data = &mut self.ws_open().data;
-                let id = data.add_sequence(format!("Combination {n}"));
+                let id = data.add_sequence(tr!("Combination {n}"));
                 for clip in clips {
                     data.push_to_sequence(id, clip);
                 }
-                self.ws_log(Entry::new(Kind::SequenceAdded, format!("Combination {n}")));
+                self.ws_log(Entry::new(Kind::SequenceAdded, tr!("Combination {n}")));
                 self.ws_persist();
                 Task::none()
             }
@@ -829,9 +914,9 @@ impl App {
                         .sequence(id)
                         .map(|s| s.name.clone())
                         .unwrap_or_default();
-                    self.ws_snapshot("Rename a combination");
+                    self.ws_snapshot(tr!("Rename a combination"));
                     self.workspace.renaming = Some(id);
-                    self.ws_log(Entry::new(Kind::SequenceChanged, format!("renamed {old}")));
+                    self.ws_log(Entry::new(Kind::SequenceChanged, tr!("renamed {old}")));
                 }
                 if let Some(seq) = self.ws_open().data.sequence_mut(id) {
                     seq.name = name;
@@ -839,16 +924,16 @@ impl App {
                 self.ws_persist();
                 Task::none()
             }
-            Msg::SeqAdd(id, choice) => self.ws_seq_change(id, "Add to a combination", |d| {
+            Msg::SeqAdd(id, choice) => self.ws_seq_change(id, tr!("Add to a combination"), |d| {
                 d.push_to_sequence(id, choice.id)
             }),
             Msg::SeqMove(id, at, by) => {
-                self.ws_seq_change(id, "Change a combination's order", |d| {
+                self.ws_seq_change(id, tr!("Change a combination's order"), |d| {
                     d.move_in_sequence(id, at, by)
                 })
             }
             Msg::SeqRemoveItem(id, at) => {
-                self.ws_seq_change(id, "Take out of a combination", |d| {
+                self.ws_seq_change(id, tr!("Take out of a combination"), |d| {
                     d.remove_from_sequence(id, at)
                 })
             }
@@ -859,7 +944,7 @@ impl App {
                     .sequence(id)
                     .map(|s| s.name.clone())
                     .unwrap_or_default();
-                self.ws_snapshot("Delete a combination");
+                self.ws_snapshot(tr!("Delete a combination"));
                 if self.ws_open().data.remove_sequence(id) {
                     self.ws_log(Entry::new(Kind::SequenceRemoved, name));
                     self.ws_persist();
@@ -879,7 +964,7 @@ impl App {
                         let path = open.path.clone();
                         self.workspace.asking = None;
                         if let Err(e) = self.ws_save_to(path) {
-                            self.alert(&format!("The project could not be saved: {e}"));
+                            self.alert(&tr!("The project could not be saved: {e}"));
                             return Task::none();
                         }
                         self.ws_continue(after)
@@ -949,7 +1034,7 @@ impl App {
         let name = ws
             .open
             .as_ref()
-            .map_or_else(|| "No project yet".to_string(), Open::title);
+            .map_or_else(|| tr!("No project yet").to_string(), Open::title);
         let has_clips = ws.open.as_ref().is_some_and(|o| !o.data.clips.is_empty());
         let can_save = ws
             .open
@@ -967,8 +1052,8 @@ impl App {
             .align_y(Alignment::Center)
             .into(),
             iced::widget::space().width(10).into(),
-            small("New", Some(Msg::New)),
-            small("Open...", Some(Msg::Open)),
+            small(tr!("New"), Some(Msg::New)),
+            small(tr!("Open..."), Some(Msg::Open)),
         ];
         if !ws.recent.is_empty() {
             let recent: Vec<Recent> = ws.recent.iter().cloned().map(Recent).collect();
@@ -976,19 +1061,19 @@ impl App {
                 pick_list(recent, None::<Recent>, |r| {
                     Message::Workspace(Msg::OpenRecent(r))
                 })
-                .placeholder("Recent")
+                .placeholder(tr!("Recent"))
                 .text_size(13)
                 .padding([6, 10])
                 .style(theme::pick(t))
                 .into(),
             );
         }
-        items.push(small("Save", can_save.then_some(Msg::Save)));
-        items.push(small("Save as...", has_clips.then_some(Msg::SaveAs)));
-        items.push(small("Undo", ws.undo.next_undo().map(|_| Msg::Undo)));
-        items.push(small("Redo", ws.undo.next_redo().map(|_| Msg::Redo)));
+        items.push(small(tr!("Save"), can_save.then_some(Msg::Save)));
+        items.push(small(tr!("Save as..."), has_clips.then_some(Msg::SaveAs)));
+        items.push(small(tr!("Undo"), ws.undo.next_undo().map(|_| Msg::Undo)));
+        items.push(small(tr!("Redo"), ws.undo.next_redo().map(|_| Msg::Redo)));
         items.push(
-            button(text("History").size(13))
+            button(text(tr!("History")).size(13))
                 .padding([6, 12])
                 .style(theme::outline_btn(t))
                 .on_press_maybe(
@@ -1011,18 +1096,19 @@ impl App {
                 container(
                     row![
                         icons::icon(icons::INFO, 18.0, t.accent),
-                        text(format!(
-                            "A project you didn't save last time has {clips} recording{}.",
-                            if *clips == 1 { "" } else { "s" }
+                        text(trn!(
+                            *clips,
+                            "A project you didn't save last time has {n} recording.",
+                            "A project you didn't save last time has {n} recordings."
                         ))
                         .size(13)
                         .color(t.text)
                         .width(Length::Fill),
-                        button(text("Restore").size(12))
+                        button(text(tr!("Restore")).size(12))
                             .padding([6, 12])
                             .style(theme::primary(t))
                             .on_press(Message::Workspace(Msg::Restore)),
-                        button(text("Discard").size(12))
+                        button(text(tr!("Discard")).size(12))
                             .padding([6, 12])
                             .style(theme::outline_btn(t))
                             .on_press(Message::Workspace(Msg::Discard)),
@@ -1051,16 +1137,21 @@ impl App {
         let heading = |label: &'static str| text(label).size(15).font(semibold()).color(t.text);
 
         let title = column![
-            text("Projects").size(22).font(semibold()).color(t.text),
-            text("A project keeps your recordings, combinations and history together.")
-                .size(13)
-                .color(t.muted),
+            text(tr!("Projects"))
+                .size(22)
+                .font(semibold())
+                .color(t.text),
+            text(tr!(
+                "A project keeps your recordings, combinations and history together."
+            ))
+            .size(13)
+            .color(t.muted),
         ]
         .spacing(4)
         .width(Length::Fill);
         let actions = row![
-            action("New", Some(Message::Workspace(Msg::New))),
-            action("Open...", Some(Message::Workspace(Msg::Open))),
+            action(tr!("New"), Some(Message::Workspace(Msg::New))),
+            action(tr!("Open..."), Some(Message::Workspace(Msg::Open))),
         ]
         .spacing(8);
         let header: Element<'_, Message> = if narrow {
@@ -1068,7 +1159,7 @@ impl App {
                 button(
                     row![
                         icons::icon(icons::ARROW_LEFT, 16.0, t.text),
-                        text("Back").size(13)
+                        text(tr!("Back")).size(13)
                     ]
                     .spacing(6)
                     .align_y(Alignment::Center),
@@ -1095,7 +1186,7 @@ impl App {
                 let has_clips = clips > 0;
                 let can_save = open.dirty || (open.temporary() && has_clips);
                 let place = if open.temporary() {
-                    "Not saved yet. ViPr keeps it for you until you save it.".to_string()
+                    tr!("Not saved yet. ViPr keeps it for you until you save it.").to_string()
                 } else {
                     crate::clean_separators(&open.path.display().to_string())
                 };
@@ -1108,21 +1199,21 @@ impl App {
                                 .font(semibold())
                                 .color(t.text),
                             text(place).size(12).color(t.muted),
-                            text(format!(
-                                "{clips} recording{}",
-                                if clips == 1 { "" } else { "s" }
-                            ))
-                            .size(12)
-                            .color(t.muted),
+                            text(trn!(clips, "{n} recording", "{n} recordings"))
+                                .size(12)
+                                .color(t.muted),
                         ]
                         .spacing(2)
                         .width(Length::Fill),
-                        action("Save", can_save.then_some(Message::Workspace(Msg::Save))),
                         action(
-                            "Save as...",
+                            tr!("Save"),
+                            can_save.then_some(Message::Workspace(Msg::Save))
+                        ),
+                        action(
+                            tr!("Save as..."),
                             has_clips.then_some(Message::Workspace(Msg::SaveAs))
                         ),
-                        button(text("Recordings").size(13))
+                        button(text(tr!("Recordings")).size(13))
                             .padding([7, 14])
                             .style(theme::primary(t))
                             .on_press(Message::Back),
@@ -1137,10 +1228,12 @@ impl App {
             }
             None => container(
                 column![
-                    text("No project is open.").size(14).color(t.text),
-                    text("Add a recording to start one, or open a saved project below.")
-                        .size(13)
-                        .color(t.muted),
+                    text(tr!("No project is open.")).size(14).color(t.text),
+                    text(tr!(
+                        "Add a recording to start one, or open a saved project below."
+                    ))
+                    .size(13)
+                    .color(t.muted),
                 ]
                 .spacing(2),
             )
@@ -1154,7 +1247,7 @@ impl App {
         let mut recent = column![].spacing(8);
         if ws.recent.is_empty() {
             recent = recent.push(
-                text("Projects you save or open will be listed here.")
+                text(tr!("Projects you save or open will be listed here."))
                     .size(13)
                     .color(t.muted),
             );
@@ -1169,13 +1262,13 @@ impl App {
                 .map(|p| crate::clean_separators(&p.display().to_string()))
                 .unwrap_or_default();
             let end: Element<'_, Message> = if is_open {
-                container(text("Open now").size(12).color(t.accent))
+                container(text(tr!("Open now")).size(12).color(t.accent))
                     .padding([3, 10])
                     .style(theme::chip(t.accent))
                     .into()
             } else {
                 action(
-                    "Open",
+                    tr!("Open"),
                     Some(Message::Workspace(Msg::OpenRecent(Recent(path.clone())))),
                 )
             };
@@ -1207,24 +1300,25 @@ impl App {
         let history: Element<'_, Message> = if ws.open.is_some() {
             self.ws_history(t)
         } else {
-            text("Open or start a project to see what has happened in it.")
-                .size(13)
-                .color(t.muted)
-                .into()
+            text(tr!(
+                "Open or start a project to see what has happened in it."
+            ))
+            .size(13)
+            .color(t.muted)
+            .into()
         };
 
         scrollable(
             container(
+                // A heading sits closer to what it names than to the section above it, so each one reads as a group.
                 column![
                     header,
-                    heading("Current project"),
-                    current,
-                    heading("Recent projects"),
-                    recent,
-                    heading("History"),
-                    history,
+                    column![heading(tr!("Current project")), current].spacing(10),
+                    column![heading(tr!("Recent projects")), recent].spacing(10),
+                    column![heading(tr!("Known voices")), self.ws_voices(t)].spacing(10),
+                    column![heading(tr!("History")), history].spacing(10),
                 ]
-                .spacing(14),
+                .spacing(28),
             )
             .padding(if narrow { 16 } else { 28 })
             .max_width(980),
@@ -1235,11 +1329,114 @@ impl App {
         .into()
     }
 
+    /// The open project's known voices, with Rename and Forget; an explanation where there are none.
+    fn ws_voices(&self, t: Tokens) -> Element<'_, Message> {
+        let note = |s: &'static str| text(s).size(13).color(t.muted);
+        let open = self.workspace.open.as_ref();
+        if open.is_none_or(Open::temporary) {
+            return note(
+                tr!("Save the project to keep known voices. They are stored next to the project file, so an unsaved \
+                 project has none."),
+            )
+            .into();
+        }
+        let library = match &self.workspace.voices {
+            Some((path, library)) if open.is_some_and(|o| &o.path == path) => library,
+            _ => return note(tr!("No known voices yet.")).into(),
+        };
+        if library.voices.is_empty() {
+            return note(
+                tr!("No known voices yet. In a transcript, type a speaker's name and press the bookmark next to it: later \
+                 recordings in this project then name that speaker by themselves."),
+            )
+            .into();
+        }
+        let mut list = column![
+            text(tr!(
+                "Voice prints stay in this project's folder and are never sent anywhere."
+            ))
+            .size(12)
+            .color(t.muted)
+        ]
+        .spacing(8);
+        for voice in &library.voices {
+            let editing = self
+                .workspace
+                .voice_edit
+                .as_ref()
+                .filter(|(id, _)| *id == voice.id);
+            let line: Element<'_, Message> = match editing {
+                Some((_, typed)) => row![
+                    text_input(tr!("Name"), typed)
+                        .on_input(|v| Message::Workspace(Msg::VoiceTyped(v)))
+                        .on_submit(Message::Workspace(Msg::VoiceRenameSave))
+                        .size(13)
+                        .padding(7)
+                        .style(theme::input(t))
+                        .width(Length::Fill),
+                    button(text(tr!("Save")).size(13))
+                        .padding([7, 12])
+                        .style(theme::primary(t))
+                        .on_press_maybe(
+                            (!typed.trim().is_empty())
+                                .then_some(Message::Workspace(Msg::VoiceRenameSave))
+                        ),
+                    button(text(tr!("Cancel")).size(13))
+                        .padding([7, 12])
+                        .style(theme::ghost(t))
+                        .on_press(Message::Workspace(Msg::VoiceRenameCancel)),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center)
+                .into(),
+                None => {
+                    let samples = voice.prints.len();
+                    row![
+                        icons::icon(icons::BOOKMARK, 16.0, t.accent),
+                        column![
+                            text(crate::clean_separators(&voice.name))
+                                .size(14)
+                                .font(semibold())
+                                .color(t.text),
+                            text(trn!(
+                                samples,
+                                "Learned from {n} recording",
+                                "Learned from {n} recordings"
+                            ))
+                            .size(12)
+                            .color(t.muted),
+                        ]
+                        .spacing(2)
+                        .width(Length::Fill),
+                        button(text(tr!("Rename")).size(13))
+                            .padding([7, 12])
+                            .style(theme::outline_btn(t))
+                            .on_press(Message::Workspace(Msg::VoiceRename(voice.id))),
+                        button(text(tr!("Forget")).size(13))
+                            .padding([7, 12])
+                            .style(theme::outline_btn(t))
+                            .on_press(Message::Workspace(Msg::VoiceForget(voice.id))),
+                    ]
+                    .spacing(12)
+                    .align_y(Alignment::Center)
+                    .into()
+                }
+            };
+            list = list.push(
+                container(line)
+                    .padding([10, 14])
+                    .width(Length::Fill)
+                    .style(theme::card(t)),
+            );
+        }
+        list.into()
+    }
+
     fn ws_history(&self, t: Tokens) -> Element<'_, Message> {
         let mut list = column![].spacing(6);
         if self.workspace.history.is_empty() {
             list = list.push(
-                text("Nothing has happened in this project yet.")
+                text(tr!("Nothing has happened in this project yet."))
                     .size(12)
                     .color(t.muted),
             );
@@ -1318,11 +1515,11 @@ impl App {
         let jobs = match self.ws_sequence_jobs(id) {
             Ok(jobs) if !jobs.is_empty() => jobs,
             Ok(_) => {
-                self.tell("Add recordings to the combination first.");
+                self.tell(tr!("Add recordings to the combination first."));
                 return;
             }
             Err(title) => {
-                self.tell(&format!(
+                self.tell(&tr!(
                     "Every recording in a combination has to be transcribed first, and {title} isn't yet."
                 ));
                 return;
@@ -1330,8 +1527,8 @@ impl App {
         };
         let items: Vec<crate::JobRef> = jobs.iter().filter_map(|j| self.job_ref(*j)).collect();
         if let Some(gone) = items.iter().find(|i| !i.media.is_file()) {
-            self.alert(&format!(
-                "The recording {} is not where it was. Find it first.",
+            self.alert(&tr!(
+                "The recording {0} is not where it was. Find it first.",
                 crate::file_name(&gone.media)
             ));
             return;
@@ -1385,14 +1582,14 @@ impl App {
         let mut col = column![
             row![
                 column![
-                    text("Combinations").size(15).font(semibold()).color(t.text),
-                    text("Join recordings into one video, one after another. Each keeps its own cuts.")
+                    text(tr!("Combinations")).size(15).font(semibold()).color(t.text),
+                    text(tr!("Join recordings into one video, one after another. Each keeps its own cuts."))
                         .size(12)
                         .color(t.muted),
                 ]
                 .spacing(2)
                 .width(Length::Fill),
-                button(text("New combination").size(13))
+                button(text(tr!("New combination")).size(13))
                     .padding([7, 12])
                     .style(theme::outline_btn(t))
                     .on_press(Message::Workspace(Msg::SeqNew)),
@@ -1414,17 +1611,17 @@ impl App {
             let ready = self.ws_sequence_jobs(id).is_ok_and(|j| !j.is_empty());
             let mut card = column![
                 row![
-                    text_input("Name", &seq.name)
+                    text_input(tr!("Name"), &seq.name)
                         .on_input(move |v| Message::Workspace(Msg::SeqRename(id, v)))
                         .style(theme::input(t))
                         .padding(7)
                         .size(13)
                         .width(Length::Fill),
-                    button(text("Export...").size(13))
+                    button(text(tr!("Export...")).size(13))
                         .padding([7, 12])
                         .style(theme::primary(t))
                         .on_press_maybe(ready.then_some(Message::Workspace(Msg::SeqExport(id)))),
-                    small("Delete", Some(Msg::SeqDelete(id))),
+                    small(tr!("Delete"), Some(Msg::SeqDelete(id))),
                 ]
                 .spacing(8)
                 .align_y(Alignment::Center)
@@ -1439,7 +1636,7 @@ impl App {
                         length += t.audio_seconds;
                         crate::clock(t.audio_seconds)
                     }
-                    _ => "not transcribed yet".to_string(),
+                    _ => tr!("not transcribed yet").to_string(),
                 };
                 card = card.push(
                     row![
@@ -1464,20 +1661,20 @@ impl App {
                 );
             }
             if seq.items.is_empty() {
-                card = card.push(text("No recordings yet.").size(12).color(t.muted));
+                card = card.push(text(tr!("No recordings yet.")).size(12).color(t.muted));
             }
             card = card.push(
                 row![
                     pick_list(choices.clone(), None::<ClipChoice>, move |c| {
                         Message::Workspace(Msg::SeqAdd(id, c))
                     })
-                    .placeholder("Add a recording")
+                    .placeholder(tr!("Add a recording"))
                     .text_size(12)
                     .padding([5, 9])
                     .style(theme::pick(t)),
                     iced::widget::space::horizontal(),
                     text(if length > 0.0 {
-                        format!("{} before cuts", crate::clock(length))
+                        tr!("{0} before cuts", crate::clock(length))
                     } else {
                         String::new()
                     })
@@ -1532,36 +1729,36 @@ impl App {
             .as_ref()
             .map_or_else(String::new, |o| file_stem(&o.path));
         let then = match after {
-            After::Close => "before closing",
-            After::New => "before starting a new project",
-            After::Open(_) => "before opening another project",
+            After::Close => tr!("before closing"),
+            After::New => tr!("before starting a new project"),
+            After::Open(_) => tr!("before opening another project"),
         };
         Some(
             container(
                 column![
-                    text(format!(
-                        "Save the changes to {}?",
+                    text(tr!(
+                        "Save the changes to {0}?",
                         crate::clean_separators(&name)
                     ))
                     .size(16)
                     .font(semibold())
                     .color(t.text),
-                    text(format!(
+                    text(tr!(
                         "The project has changes that are not saved yet, {then}."
                     ))
                     .size(13)
                     .color(t.muted),
                     row![
                         iced::widget::space::horizontal(),
-                        button(text("Cancel").size(13))
+                        button(text(tr!("Cancel")).size(13))
                             .padding([8, 14])
                             .style(theme::ghost(t))
                             .on_press(Message::Workspace(Msg::AnswerCancel)),
-                        button(text("Don't save").size(13))
+                        button(text(tr!("Don't save")).size(13))
                             .padding([8, 14])
                             .style(theme::outline_btn(t))
                             .on_press(Message::Workspace(Msg::AnswerDiscard)),
-                        button(text("Save").size(13))
+                        button(text(tr!("Save")).size(13))
                             .padding([8, 14])
                             .style(theme::primary(t))
                             .on_press(Message::Workspace(Msg::AnswerSave)),
@@ -1580,8 +1777,8 @@ impl App {
 
 async fn pick_project() -> Option<PathBuf> {
     rfd::AsyncFileDialog::new()
-        .set_title("Open a project")
-        .add_filter("ViPr project", &[workspace::EXTENSION])
+        .set_title(tr!("Open a project"))
+        .add_filter(tr!("ViPr project"), &[workspace::EXTENSION])
         .pick_file()
         .await
         .map(|f| f.path().to_path_buf())
@@ -1589,8 +1786,8 @@ async fn pick_project() -> Option<PathBuf> {
 
 async fn save_project_as(name: String) -> Option<PathBuf> {
     rfd::AsyncFileDialog::new()
-        .set_title("Save the project")
-        .add_filter("ViPr project", &[workspace::EXTENSION])
+        .set_title(tr!("Save the project"))
+        .add_filter(tr!("ViPr project"), &[workspace::EXTENSION])
         .set_file_name(format!("{name}.{}", workspace::EXTENSION))
         .save_file()
         .await

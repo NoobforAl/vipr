@@ -42,3 +42,5 @@ validation/export_test/
 # Python caches
 __pycache__/
 *.pyc
+
+Sample-Videos/

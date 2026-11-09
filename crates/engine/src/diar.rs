@@ -23,6 +23,20 @@ pub struct DiarResult {
     #[serde(default)]
     pub elapsed_seconds: f64,
     pub turns: Vec<DiarTurn>,
+    /// File name of the embedding model the prints come from; prints of different models can't be compared.
+    /// Empty in files written before voice prints existed.
+    #[serde(default)]
+    pub embedding_model: String,
+    /// `speakers[i]` is speaker `i`'s voice print. Empty in older files.
+    #[serde(default)]
+    pub speakers: Vec<VoicePrint>,
+}
+
+/// A speaker's voice: the unit-length mean of its embeddings, and how many seconds of speech it comes from.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct VoicePrint {
+    pub print: Vec<f32>,
+    pub seconds: f32,
 }
 
 impl DiarResult {

@@ -18,9 +18,10 @@ use engine::lang::clean_separators;
 use engine::profiles::{Profile, ProfileStore, format_glossary, parse_glossary};
 use engine::settings::Settings;
 use iced::widget::text_editor::{Action, Content, Edit};
-use iced::widget::{column, container, pick_list, row, space, text, text_editor, text_input};
+use iced::widget::{pick_list, space, text_editor, text_input};
 use iced::{Alignment, Background, Border, Element, Length, Task, Theme, border};
 
+use crate::i18n::{column, container, row, text, tr};
 use crate::icons;
 use crate::out::Out;
 use crate::theme::{self, Tokens};
@@ -201,9 +202,13 @@ fn name_changed(state: &mut State, typed: &str) -> Task<Msg> {
         .as_ref()
         .is_some_and(|store| store.name_taken(&name, selected));
     state.name_problem = if name.is_empty() {
-        Some("A profile needs a name. The old one stays until this is filled in.")
+        Some(tr!(
+            "A profile needs a name. The old one stays until this is filled in."
+        ))
     } else if taken {
-        Some("Another profile has this name. The old one stays until this is changed.")
+        Some(tr!(
+            "Another profile has this name. The old one stays until this is changed."
+        ))
     } else {
         None
     };
@@ -273,9 +278,7 @@ fn save_now(state: &mut State) {
             state.save_error = None;
         }
         Err(e) => {
-            state.save_error = Some(clean_separators(&format!(
-                "Profiles could not be saved: {e}"
-            )));
+            state.save_error = Some(clean_separators(&tr!("Profiles could not be saved: {e}")));
         }
     }
 }
@@ -306,7 +309,7 @@ pub fn view<'a>(state: &'a State, settings: &'a Settings, tokens: Tokens) -> Ele
     let profiles = state.store.as_ref().map_or(&[][..], |s| &s.profiles[..]);
     let none = Choice {
         id: None,
-        label: "No profile".into(),
+        label: tr!("No profile").into(),
     };
     let mut choices = vec![none.clone()];
     choices.extend(profiles.iter().map(|p| Choice {
@@ -321,14 +324,17 @@ pub fn view<'a>(state: &'a State, settings: &'a Settings, tokens: Tokens) -> Ele
     body = body.push(
         row![
             column![
-                text("Active profile").size(14).color(t.text),
-                text("New translations and comparisons use its prompt and keywords.")
-                    .size(12)
-                    .color(t.muted),
+                text(tr!("Active profile")).size(14).color(t.text),
+                text(tr!(
+                    "New translations and comparisons use its prompt and keywords."
+                ))
+                .size(12)
+                .color(t.muted),
             ]
             .spacing(2)
             .width(Length::Fill),
             pick_list(choices, Some(current), Msg::SetActive)
+                .text_size(13)
                 .style(theme::pick(t))
                 .padding(9)
                 .width(Length::Fixed(240.0)),
@@ -348,7 +354,7 @@ pub fn view<'a>(state: &'a State, settings: &'a Settings, tokens: Tokens) -> Ele
     let new = button(
         row![
             icons::icon(icons::PLUS, 14.0, t.text),
-            text("New profile").size(13)
+            text(tr!("New profile")).size(13)
         ]
         .spacing(6)
         .align_y(Alignment::Center),
@@ -373,8 +379,8 @@ pub fn view<'a>(state: &'a State, settings: &'a Settings, tokens: Tokens) -> Ele
 
 fn editor(state: &State, t: Tokens) -> Element<'_, Msg> {
     let mut name = column![
-        label("Name", t),
-        text_input("Profile name", &state.name)
+        label(tr!("Name"), t),
+        text_input(tr!("Profile name"), &state.name)
             .size(13)
             .padding(9)
             .style(theme::input(t))
@@ -385,12 +391,16 @@ fn editor(state: &State, t: Tokens) -> Element<'_, Msg> {
         name = name.push(text(problem).size(12).color(t.warn));
     }
     let prompt = column![
-        label("Prompt", t),
-        text("Background for the AI: the subject, the tone, who it's for.")
-            .size(12)
-            .color(t.muted),
+        label(tr!("Prompt"), t),
+        text(tr!(
+            "Background for the AI: the subject, the tone, who it's for."
+        ))
+        .size(12)
+        .color(t.muted),
         text_editor(&state.prompt)
-            .placeholder("This recording is a lecture on cell biology, for students.")
+            .placeholder(tr!(
+                "This recording is a lecture on cell biology, for students."
+            ))
             .size(13)
             .padding(9)
             .height(Length::Fixed(EDITOR_HEIGHT))
@@ -399,12 +409,12 @@ fn editor(state: &State, t: Tokens) -> Element<'_, Msg> {
     ]
     .spacing(4);
     let keywords = column![
-        label("Glossary keywords", t),
-        text("One per line or separated by commas. Write source=target to fix how a term is translated.")
+        label(tr!("Glossary keywords"), t),
+        text(tr!("One per line or separated by commas. Write source=target to fix how a term is translated."))
             .size(12)
             .color(t.muted),
         text_editor(&state.glossary)
-            .placeholder("Kubernetes\nGPU=graphics processor")
+            .placeholder(tr!("Kubernetes\nGPU=graphics processor"))
             .size(13)
             .padding(9)
             .height(Length::Fixed(EDITOR_HEIGHT))
@@ -413,22 +423,22 @@ fn editor(state: &State, t: Tokens) -> Element<'_, Msg> {
     ]
     .spacing(4);
     let limitation = text(
-        "In right-to-left text the caret and selection can appear on the wrong side while editing. The text itself is saved correctly.",
+        tr!("In right-to-left text the caret and selection can appear on the wrong side while editing. The text itself is saved correctly."),
     )
     .size(12)
     .color(t.faint);
 
     let delete: Element<'_, Msg> = if state.confirm_delete {
         row![
-            text("Delete this profile? This can't be undone.")
+            text(tr!("Delete this profile? This can't be undone."))
                 .size(13)
                 .color(t.bad)
                 .width(Length::Fill),
-            button(text("Delete").size(13))
+            button(text(tr!("Delete")).size(13))
                 .padding([7, 12])
                 .style(theme::outline_btn(t))
                 .on_press(Msg::Delete),
-            button(text("Keep").size(13))
+            button(text(tr!("Keep")).size(13))
                 .padding([7, 12])
                 .style(theme::ghost(t))
                 .on_press(Msg::CancelDelete),
@@ -439,7 +449,7 @@ fn editor(state: &State, t: Tokens) -> Element<'_, Msg> {
     } else {
         row![
             space::horizontal(),
-            button(text("Delete profile").size(13))
+            button(text(tr!("Delete profile")).size(13))
                 .padding([7, 12])
                 .style(theme::ghost(t))
                 .on_press(Msg::AskDelete),

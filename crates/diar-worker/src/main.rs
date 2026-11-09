@@ -5,7 +5,9 @@
 //!               --embedding wespeaker_en_voxceleb_CAM++.onnx --out meeting.diar.json [--num-speakers 2]
 //!
 //! stdout: JSON-lines events (`audio`, `progress`, `done`, `error`), same style as `asr-worker`.
-//! Output file: `{"num_speakers":2,"audio_seconds":..,"elapsed_seconds":..,"turns":[{"start","end","speaker"}]}`.
+//! Output file: `{"num_speakers":2,"audio_seconds":..,"elapsed_seconds":..,"turns":[{"start","end","speaker"}],
+//! "embedding_model":"<file name>","speakers":[{"print":[..],"seconds":..}]}`. `speakers[i]` is the voice print of
+//! speaker `i` (unit length, see `engine::voices`).
 
 use std::path::PathBuf;
 use std::time::Instant;
@@ -324,7 +326,21 @@ fn run(args: &Args) -> Result<()> {
     frames.sort_by(|a, b| a.0.total_cmp(&b.0));
 
     let mut turns: Vec<DiarTurn> = merge_frames(&frames, args.max_gap, 0.1);
-    renumber_by_first_appearance(&mut turns);
+    let order = renumber_by_first_appearance(&mut turns);
+    // voice prints, so a project can recognise a known voice in later recordings (engine::voices); four decimals
+    // are far finer than the differences between voices and keep the file small
+    let speakers: Vec<serde_json::Value> = speaker_prints(&embs, &weights, &labels, &order)
+        .into_iter()
+        .map(|p| {
+            let print: Vec<f32> = p.print.iter().map(|x| (x * 1e4).round() / 1e4).collect();
+            json!({"print": print, "seconds": p.seconds})
+        })
+        .collect();
+    let embedding_model = args
+        .embedding
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
     let speakers_found = turns
         .iter()
         .map(|t| t.speaker)
@@ -338,6 +354,8 @@ fn run(args: &Args) -> Result<()> {
         "audio_seconds": audio_seconds,
         "elapsed_seconds": elapsed,
         "turns": turns,
+        "embedding_model": embedding_model,
+        "speakers": speakers,
     });
     if let Some(dir) = args.out.parent().filter(|d| !d.as_os_str().is_empty()) {
         std::fs::create_dir_all(dir)?;

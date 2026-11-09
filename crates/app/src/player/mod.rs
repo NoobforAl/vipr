@@ -25,10 +25,7 @@ use iced::futures::{SinkExt, Stream, StreamExt};
 use iced::keyboard::key::Named;
 use iced::keyboard::{Key, Modifiers};
 use iced::widget::text::{self, Shaping, Wrapping};
-use iced::widget::{
-    center, column, container, row, scrollable, shader, slider, space, stack, text as label,
-    tooltip,
-};
+use iced::widget::{center, scrollable, shader, slider, space, stack, text as label, tooltip};
 use iced::{Alignment, Color, Element, Length, Subscription, Task};
 
 use crate::fade;
@@ -36,6 +33,7 @@ use crate::icons;
 use crate::out::{JobKind, JobRef, Out, Position, content_align};
 use crate::theme::{self, Tokens};
 
+use crate::i18n::{column, container, row, tr};
 use probe::Probe;
 use session::{Config, Session, Shared};
 pub use subs::{AiDiff, SubCue, TranslatedLines, translated_lines, translation_languages};
@@ -274,7 +272,7 @@ fn load_cuts(path: &std::path::Path) -> Result<Vec<Cut>, String> {
     }
     engine::fsio::load_json::<CutsFile>(path)
         .map(|f| f.cuts)
-        .map_err(|_| "The cuts couldn't be read, so they can't be changed here.".to_string())
+        .map_err(|_| tr!("The cuts couldn't be read, so they can't be changed here.").to_string())
 }
 
 fn start_loading(state: &mut State) -> Task<Msg> {
@@ -298,13 +296,13 @@ fn media_name(job: &JobRef) -> String {
 /// What to do with a loaded file, or why it can't play.
 fn phase_after_load(loaded: &Loaded, media: &str) -> Result<PathBuf, Phase> {
     if !loaded.media_found {
-        return Err(Phase::Failed(format!("The media file is missing: {media}")));
+        return Err(Phase::Failed(tr!("The media file is missing: {media}")));
     }
     let Some(ffmpeg) = &loaded.ffmpeg else {
         return Err(Phase::NoFfmpeg);
     };
     if !loaded.probe.has_video && !loaded.probe.has_audio() {
-        return Err(Phase::Failed(format!(
+        return Err(Phase::Failed(tr!(
             "ffmpeg found no video or sound in {media}"
         )));
     }
@@ -322,7 +320,7 @@ fn track_notice(probe: &Probe) -> Option<String> {
         .as_deref()
         .map(|t| format!(" ({})", engine::lang::clean_separators(t)))
         .unwrap_or_default();
-    Some(format!("Playing audio track 1 of {total}{title}."))
+    Some(tr!("Playing audio track 1 of {total}{title}."))
 }
 
 /// The page is opening on `job`.
@@ -460,13 +458,13 @@ fn tick(state: &mut State) {
     if session.take_audio_failure() {
         state
             .notices
-            .push("The sound device stopped. Playing on without sound.".to_string());
+            .push(tr!("The sound device stopped. Playing on without sound.").to_string());
     }
     if shared.video_failed() && !state.video_failure_told {
         state.video_failure_told = true;
         state
             .notices
-            .push("ffmpeg couldn't decode the picture of this file.".to_string());
+            .push(tr!("ffmpeg couldn't decode the picture of this file.").to_string());
     }
     if state.has_video && !state.surface_seen {
         if shared.surface_ready.load(Acquire) {
@@ -510,7 +508,7 @@ fn handle(state: &mut State, msg: Msg) -> (Task<Msg>, Out) {
         Msg::Started(token, session) if token == state.token => match session {
             Some(session) => on_started(state, session),
             None => {
-                state.phase = Phase::Failed("Playback couldn't start.".to_string());
+                state.phase = Phase::Failed(tr!("Playback couldn't start.").to_string());
             }
         },
         Msg::Tick => tick(state),
@@ -595,14 +593,17 @@ fn handle(state: &mut State, msg: Msg) -> (Task<Msg>, Out) {
                     end: from.max(to),
                 });
                 state.cuts = cuts::normalize(&state.cuts, state.duration);
-                return (task, cuts_changed(state, "Cut", Some(before)));
+                return (task, cuts_changed(state, tr!("Cut"), Some(before)));
             }
         }
         Msg::CutCancel => state.cut_in = None,
         Msg::RemoveCut(i) if i < state.cuts.len() && !state.cuts_locked => {
             let before = state.cuts.clone();
             state.cuts.remove(i);
-            return (task, cuts_changed(state, "Take a cut back", Some(before)));
+            return (
+                task,
+                cuts_changed(state, tr!("Take a cut back"), Some(before)),
+            );
         }
         Msg::CutStart | Msg::RemoveCut(_) => {}
         Msg::UndoCut | Msg::RedoCut if !state.cuts_locked => {
@@ -616,9 +617,9 @@ fn handle(state: &mut State, msg: Msg) -> (Task<Msg>, Out) {
                 state.cut_in = None;
                 state.cuts = cuts;
                 let what = if matches!(msg, Msg::UndoCut) {
-                    format!("Undo: {what}")
+                    tr!("Undo: {what}")
                 } else {
-                    format!("Redo: {what}")
+                    tr!("Redo: {what}")
                 };
                 return (task, cuts_changed(state, &what, None));
             }
@@ -680,7 +681,7 @@ fn save_cuts(state: &State) {
 
 fn on_loaded(state: &mut State, loaded: Option<Arc<Loaded>>) -> Task<Msg> {
     let (Some(loaded), Some(job)) = (loaded, state.job.clone()) else {
-        state.phase = Phase::Failed("This file couldn't be opened.".to_string());
+        state.phase = Phase::Failed(tr!("This file couldn't be opened.").to_string());
         return Task::none();
     };
     state.cut_in = None;
@@ -736,8 +737,8 @@ fn on_loaded(state: &mut State, loaded: Option<Arc<Loaded>>) -> Task<Msg> {
 
 fn on_started(state: &mut State, session: Arc<Session>) {
     if let Some(problem) = &session.audio_problem {
-        state.notices.push(format!(
-            "No sound: {}.",
+        state.notices.push(tr!(
+            "No sound: {0}.",
             engine::lang::clean_separators(problem)
         ));
     }
@@ -900,7 +901,7 @@ fn cut_list<'a>(state: &'a State, t: Tokens) -> Option<Element<'a, Msg>> {
         .style(theme::chip(t.bad))
         .into()
     };
-    let mut items: Vec<Element<'a, Msg>> = vec![label("Cuts").size(12).color(t.muted).into()];
+    let mut items: Vec<Element<'a, Msg>> = vec![label(tr!("Cuts")).size(12).color(t.muted).into()];
     for (i, c) in state.cuts.iter().enumerate() {
         items.push(chip(
             format!("{} - {}", clock_text(c.start), clock_text(c.end)),
@@ -910,7 +911,7 @@ fn cut_list<'a>(state: &'a State, t: Tokens) -> Option<Element<'a, Msg>> {
     }
     if let Some(from) = state.cut_in {
         items.push(chip(
-            format!("{} - ... (press O)", clock_text(from)),
+            tr!("{0} - ... (press O)", clock_text(from)),
             from,
             Msg::CutCancel,
         ));
@@ -918,8 +919,8 @@ fn cut_list<'a>(state: &'a State, t: Tokens) -> Option<Element<'a, Msg>> {
     if !state.cuts.is_empty() {
         let removed = cuts::removed(&state.cuts);
         items.push(
-            label(format!(
-                "{} left out, the export is {}",
+            label(tr!(
+                "{0} left out, the export is {1}",
                 clock_text(removed),
                 clock_text((state.duration - removed).max(0.0))
             ))
@@ -929,8 +930,8 @@ fn cut_list<'a>(state: &'a State, t: Tokens) -> Option<Element<'a, Msg>> {
         );
     }
     for (name, msg, enabled) in [
-        ("Undo", Msg::UndoCut, undo.is_some()),
-        ("Redo", Msg::RedoCut, redo.is_some()),
+        (tr!("Undo"), Msg::UndoCut, undo.is_some()),
+        (tr!("Redo"), Msg::RedoCut, redo.is_some()),
     ] {
         if undo.is_some() || redo.is_some() {
             items.push(

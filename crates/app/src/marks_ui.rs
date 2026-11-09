@@ -19,12 +19,11 @@ use iced::futures::channel::oneshot;
 use iced::keyboard::{Key, Modifiers};
 use iced::widget::scrollable::{AbsoluteOffset, Direction, Scrollbar};
 use iced::widget::text::{Shaping, Wrapping};
-use iced::widget::{
-    Id, center, column, container, rich_text, row, scrollable, space, span, text, text_input,
-};
+use iced::widget::{Id, center, rich_text, scrollable, space, span, text_input};
 use iced::{Alignment, Element, Length, Task};
 
 use crate::fade;
+use crate::i18n::{column, container, row, text, tr};
 use crate::icons;
 use crate::out::{JobRef, Out, Position, content_align};
 use crate::player::{AiDiff, SubCue};
@@ -158,7 +157,7 @@ pub fn open(state: &mut State, job: &JobRef) -> (Task<Msg>, Out) {
         Ok(store) => Some(store),
         Err(e) => {
             // the error can quote the file's content and its path, so it counts as untrusted
-            state.problem = Some(clean_separators(&format!(
+            state.problem = Some(clean_separators(&tr!(
                 "These marks could not be read, so the file was left as it is and new marks can't be added. {e}"
             )));
             None
@@ -319,7 +318,7 @@ fn step(state: &mut State, redo: bool) {
     save(state);
     note_change(
         state,
-        &format!("{}: {what}", if redo { "Redo" } else { "Undo" }),
+        &format!("{}: {what}", if redo { tr!("Redo") } else { tr!("Undo") }),
     );
 }
 
@@ -336,8 +335,8 @@ fn add(state: &mut State, kind: MarkKind, at: Position) {
         store.add(kind, at.time, String::new(), cue);
         save(state);
         let what = match kind {
-            MarkKind::Bookmark => "Bookmark",
-            MarkKind::Flag => "Flag a line",
+            MarkKind::Bookmark => tr!("Bookmark"),
+            MarkKind::Flag => tr!("Flag a line"),
         };
         remember(state, what, before);
     }
@@ -363,7 +362,7 @@ fn remove(state: &mut State, id: u64) {
     let before = marks(state).to_vec();
     if state.store.as_mut().is_some_and(|store| store.remove(id)) {
         save(state);
-        remember(state, "Remove a mark", before);
+        remember(state, tr!("Remove a mark"), before);
     }
 }
 
@@ -383,7 +382,7 @@ fn save(state: &mut State) {
         let result = store
             .save()
             .err()
-            .map(|e| clean_separators(&format!("Marks could not be saved: {e}")));
+            .map(|e| clean_separators(&tr!("Marks could not be saved: {e}")));
         *problem.lock().unwrap_or_else(|e| e.into_inner()) = result;
         let _ = done.send(());
     });
@@ -403,7 +402,7 @@ pub fn flush(state: &mut State) {
         .is_some_and(|store| store.set_note(id, note))
     {
         save(state);
-        remember(state, "Write a note", before);
+        remember(state, tr!("Write a note"), before);
     }
 }
 
@@ -627,14 +626,14 @@ pub fn view<'a>(
         )
     };
     let mut title = row![
-        text("Subtitles").size(14).color(t.text),
+        text(tr!("Subtitles")).size(14).color(t.text),
         icons::info_tip(
-            "Click a line to jump there. The flag marks a line, and + adds a bookmark between two lines.",
+            tr!("Click a line to jump there. The flag marks a line, and + adds a bookmark between two lines."),
             t
         ),
         space::horizontal(),
-        add(icons::BOOKMARK, "Bookmark", MarkKind::Bookmark),
-        add(icons::FLAG, "Flag line", MarkKind::Flag),
+        add(icons::BOOKMARK, tr!("Bookmark"), MarkKind::Bookmark),
+        add(icons::FLAG, tr!("Flag line"), MarkKind::Flag),
     ]
     .spacing(4)
     .align_y(Alignment::Center);
@@ -643,7 +642,7 @@ pub fn view<'a>(
             button(
                 row![
                     icons::icon(icons::FOLLOW, 14.0, t.text),
-                    text("Follow").size(13)
+                    text(tr!("Follow")).size(13)
                 ]
                 .spacing(6)
                 .align_y(Alignment::Center),
@@ -656,8 +655,8 @@ pub fn view<'a>(
     let (undo, redo) = (state.undo.next_undo(), state.undo.next_redo());
     if undo.is_some() || redo.is_some() {
         for (name, msg, enabled) in [
-            ("Undo", Msg::Undo, undo.is_some()),
-            ("Redo", Msg::Redo, redo.is_some()),
+            (tr!("Undo"), Msg::Undo, undo.is_some()),
+            (tr!("Redo"), Msg::Redo, redo.is_some()),
         ] {
             title = title.push(
                 button(text(name).size(13))
@@ -676,9 +675,9 @@ pub fn view<'a>(
     }
     if cues.iter().any(|c| c.ai_edited) {
         let label = if state.show_changes {
-            "Hide AI changes"
+            tr!("Hide AI changes")
         } else {
-            "Show AI changes"
+            tr!("Show AI changes")
         };
         let mut changes = row![
             button(text(label).size(13))
@@ -705,7 +704,7 @@ pub fn view<'a>(
     let marks = marks(state);
     let items = layout(state, cues, marks);
     let body: Element<'a, Msg> = if items.is_empty() {
-        text("No subtitles or marks yet.")
+        text(tr!("No subtitles or marks yet."))
             .size(13)
             .color(t.faint)
             .into()
@@ -853,8 +852,8 @@ fn change_line<'a>(diff: &'a AiDiff, t: Tokens) -> Element<'a, Msg> {
 
 fn mark_row<'a>(state: &'a State, mark: &'a Mark, height: f32, t: Tokens) -> Element<'a, Msg> {
     let (label, color) = match mark.kind {
-        MarkKind::Bookmark => ("Bookmark", t.accent),
-        MarkKind::Flag => ("Flag", t.warn),
+        MarkKind::Bookmark => (tr!("Bookmark"), t.accent),
+        MarkKind::Flag => (tr!("Flag"), t.warn),
     };
     let top = row![
         button(text(clock(mark.time)).size(12).color(t.text))
@@ -865,7 +864,7 @@ fn mark_row<'a>(state: &'a State, mark: &'a Mark, height: f32, t: Tokens) -> Ele
             .padding([1, 7])
             .style(theme::chip(color)),
         space::horizontal(),
-        button(text("Note").size(12))
+        button(text(tr!("Note")).size(12))
             .padding([2, 6])
             .style(theme::flat(t, false))
             .on_press(Msg::EditNote(mark.id)),
@@ -881,15 +880,15 @@ fn mark_row<'a>(state: &'a State, mark: &'a Mark, height: f32, t: Tokens) -> Ele
     if state.removing == Some(mark.id) {
         body = body.push(
             row![
-                text("Remove this mark and its note?")
+                text(tr!("Remove this mark and its note?"))
                     .size(12)
                     .color(t.text)
                     .width(Length::Fill),
-                button(text("Remove").size(12))
+                button(text(tr!("Remove")).size(12))
                     .padding([2, 8])
                     .style(theme::flat(t, true))
                     .on_press(Msg::Remove(mark.id)),
-                button(text("Keep").size(12))
+                button(text(tr!("Keep")).size(12))
                     .padding([2, 8])
                     .style(theme::flat(t, false))
                     .on_press(Msg::CancelRemove),
@@ -902,22 +901,24 @@ fn mark_row<'a>(state: &'a State, mark: &'a Mark, height: f32, t: Tokens) -> Ele
         Some((id, draft)) if *id == mark.id => {
             body = body.push(
                 column![
-                    text_input("Add a note", draft)
+                    text_input(tr!("Add a note"), draft)
                         .id(Id::new(NOTE_INPUT))
                         .size(13)
                         .padding(6)
                         .style(theme::input(t))
                         .on_input(Msg::NoteChanged)
                         .on_submit(Msg::SaveNote),
-                    text("Right-to-left notes may show the caret on the wrong side.")
-                        .size(11)
-                        .color(t.faint),
+                    text(tr!(
+                        "Right-to-left notes may show the caret on the wrong side."
+                    ))
+                    .size(11)
+                    .color(t.faint),
                     row![
-                        button(text("Save").size(12))
+                        button(text(tr!("Save")).size(12))
                             .padding([2, 8])
                             .style(theme::flat(t, true))
                             .on_press(Msg::SaveNote),
-                        button(text("Cancel").size(12))
+                        button(text(tr!("Cancel")).size(12))
                             .padding([2, 8])
                             .style(theme::flat(t, false))
                             .on_press(Msg::CancelNote),

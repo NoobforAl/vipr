@@ -25,6 +25,19 @@ pub trait Chat {
     }
 }
 
+/// So a backend chosen at run time (`&mut dyn Chat`) works wherever a `Chat` is taken by value.
+impl<T: Chat + ?Sized> Chat for &mut T {
+    fn complete(&mut self, system: &str, user: &str, max_new_tokens: usize) -> Result<String> {
+        (**self).complete(system, user, max_new_tokens)
+    }
+    fn count_tokens(&self, text: &str) -> usize {
+        (**self).count_tokens(text)
+    }
+    fn complete_raw(&mut self, prompt: &str, max_new_tokens: usize) -> Result<String> {
+        (**self).complete_raw(prompt, max_new_tokens)
+    }
+}
+
 // ---------------------------------------------------------------------------- data
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]

@@ -6,6 +6,10 @@
 //!   llm-worker --model Qwen3-4B-Instruct-2507-Q4_K_M.gguf --input utterances.json --out refined.json \
 //!              [--glossary glossary.txt] [--cpu] [--ctx 4096] [--mode refine|translate|compare|chapters]
 //!
+//! With `--engine openrouter --remote-model <id>` (and no `--model`) a cloud model on OpenRouter answers instead;
+//! the key comes in `VIPR_OPENROUTER_KEY` (see `engine::openrouter`), and the `done` event gains
+//! `"remote":{"model","calls","prompt_tokens","completion_tokens","cost"}`.
+//!
 //! `--mode` defaults to `refine`, described below. The JSON of `translate` and `compare` is defined
 //! in `engine::project`. With those two modes, `--glossary` lines may be `source=target`, and
 //! `translate` resumes from `--checkpoint <stem>.<lang>.ckpt.jsonl` if given, deleting it once the
@@ -31,6 +35,7 @@ use std::time::Instant;
 use anyhow::{Context, Result, bail};
 use clap::{Parser, ValueEnum};
 use engine::fsio;
+use engine::openrouter::Client;
 use engine::profiles::GlossaryTerm;
 use engine::project::{
     ChaptersInput, CompareInput, CompareOutput, CompareStats, TranslateInput, VERSION,
@@ -43,7 +48,8 @@ use llm_worker::chapters::chapters;
 use llm_worker::checkpoint::Checkpoint;
 use llm_worker::compare::compare;
 use llm_worker::llama::{LlamaChat, init_backend, load_model};
-use llm_worker::refine::{DEFAULT_CHUNK_LINES, InUtterance, Input, Refiner};
+use llm_worker::refine::{Chat, DEFAULT_CHUNK_LINES, InUtterance, Input, Refiner};
+use llm_worker::remote::{self, RemoteChat};
 use llm_worker::translate::translate_with;
 use serde::de::DeserializeOwned;
 use serde_json::json;
@@ -62,15 +68,32 @@ enum Mode {
     Chapters,
 }
 
+/// Which model answers.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, ValueEnum)]
+enum Engine {
+    /// The GGUF file given with `--model`, run on this computer
+    #[default]
+    Local,
+    /// A cloud model on OpenRouter (`--remote-model`); the key comes in the environment variable
+    /// `VIPR_OPENROUTER_KEY`, never on the command line
+    Openrouter,
+}
+
 #[derive(Parser)]
-#[command(about = "Transcript text-cleanup worker (llama.cpp)")]
+#[command(about = "Transcript text-cleanup worker (llama.cpp or OpenRouter)")]
 struct Args {
     /// What to do with the input
     #[arg(long, value_enum, default_value_t)]
     mode: Mode,
-    /// GGUF model file (Qwen3-4B-Instruct-2507 recommended)
+    /// Which model answers
+    #[arg(long, value_enum, default_value_t)]
+    engine: Engine,
+    /// GGUF model file (Qwen3-4B-Instruct-2507 recommended); needed for the local engine
     #[arg(long)]
-    model: PathBuf,
+    model: Option<PathBuf>,
+    /// OpenRouter model id, e.g. `openai/gpt-4o-mini`; needed for the OpenRouter engine
+    #[arg(long)]
+    remote_model: Option<String>,
     /// Input JSON (see the top of main.rs)
     #[arg(long)]
     input: PathBuf,
@@ -112,6 +135,62 @@ fn parse_prompt_style(name: &str) -> Result<PromptStyle, String> {
 
 fn event(v: serde_json::Value) {
     println!("{v}");
+}
+
+/// The `done` event; with OpenRouter it also says what the run cost.
+fn done(args: &Args, mut v: serde_json::Value) {
+    if args.engine == Engine::Openrouter {
+        let s = remote::spent();
+        v["remote"] = json!({
+            "model": args.remote_model,
+            "calls": s.calls,
+            "prompt_tokens": s.prompt_tokens,
+            "completion_tokens": s.completion_tokens,
+            "cost": s.cost,
+        });
+    }
+    event(v);
+}
+
+/// Starts the chosen engine and hands it to `f`. `fit` wraps it in [`FitContext`], so a prompt too long for the
+/// context fails its own chunk instead of the run. Says `model_loaded` once the engine is ready.
+fn with_chat<R>(args: &Args, fit: bool, f: impl FnOnce(&mut dyn Chat) -> Result<R>) -> Result<R> {
+    let t = Instant::now();
+    let loaded = || event(json!({"event": "model_loaded", "seconds": t.elapsed().as_secs_f64()}));
+    match args.engine {
+        Engine::Local => {
+            let path = args
+                .model
+                .as_deref()
+                .context("--model is needed for the local engine")?;
+            let backend = init_backend()?;
+            let model = load_model(&backend, path, args.cpu)?;
+            let chat = LlamaChat::new(&backend, &model, args.ctx, args.threads, !args.kv_f16)?;
+            loaded();
+            if fit {
+                f(&mut FitContext::new(chat, args.ctx as usize))
+            } else {
+                let mut chat = chat;
+                f(&mut chat)
+            }
+        }
+        Engine::Openrouter => {
+            let id = args
+                .remote_model
+                .as_deref()
+                .filter(|m| !m.trim().is_empty())
+                .context("--remote-model is needed for the OpenRouter engine")?;
+            let client = Client::from_env().map_err(anyhow::Error::from)?;
+            let chat = RemoteChat::new(client, id);
+            loaded();
+            if fit {
+                f(&mut FitContext::new(chat, args.ctx as usize))
+            } else {
+                let mut chat = chat;
+                f(&mut chat)
+            }
+        }
+    }
 }
 
 fn main() {
@@ -217,34 +296,32 @@ fn run_translate(args: &Args) -> Result<()> {
     }
     (input.glossary, input.hints) = merged_terms(&input.glossary, &file_terms(args)?);
 
-    let t = Instant::now();
-    let backend = init_backend()?;
-    let model = load_model(&backend, &args.model, args.cpu)?;
-    let chat = LlamaChat::new(&backend, &model, args.ctx, args.threads, !args.kv_f16)?;
-    let mut chat = FitContext::new(chat, args.ctx as usize);
-    event(json!({"event": "model_loaded", "seconds": t.elapsed().as_secs_f64()}));
-
-    let output = translate_with(
-        &mut chat,
-        &input,
-        args.prompt_style,
-        args.checkpoint.as_deref(),
-        &mut percent_events(),
-    )?;
+    let output = with_chat(args, true, |chat| {
+        translate_with(
+            chat,
+            &input,
+            args.prompt_style,
+            args.checkpoint.as_deref(),
+            &mut percent_events(),
+        )
+    })?;
     fsio::save_json(&args.out, &output)?;
     if let Some(path) = &args.checkpoint {
         Checkpoint::open(path)?.0.finish()?;
     }
 
-    event(json!({
-        "event": "done",
-        "output": args.out,
-        "translated": output.stats.translated,
-        "untranslated": output.stats.untranslated,
-        "flagged": output.stats.flagged,
-        "resumed": output.stats.resumed,
-        "elapsed_seconds": started.elapsed().as_secs_f64(),
-    }));
+    done(
+        args,
+        json!({
+            "event": "done",
+            "output": args.out,
+            "translated": output.stats.translated,
+            "untranslated": output.stats.untranslated,
+            "flagged": output.stats.flagged,
+            "resumed": output.stats.resumed,
+            "elapsed_seconds": started.elapsed().as_secs_f64(),
+        }),
+    );
     Ok(())
 }
 
@@ -255,23 +332,21 @@ fn run_chapters(args: &Args) -> Result<()> {
         bail!("the input has no lines");
     }
 
-    let t = Instant::now();
-    let backend = init_backend()?;
-    let model = load_model(&backend, &args.model, args.cpu)?;
-    let chat = LlamaChat::new(&backend, &model, args.ctx, args.threads, !args.kv_f16)?;
-    let mut chat = FitContext::new(chat, args.ctx as usize);
-    event(json!({"event": "model_loaded", "seconds": t.elapsed().as_secs_f64()}));
-
-    let output = chapters(&mut chat, &input, &mut percent_events())?;
+    let output = with_chat(args, true, |chat| {
+        chapters(chat, &input, &mut percent_events())
+    })?;
     fsio::save_json(&args.out, &output)?;
 
-    event(json!({
-        "event": "done",
-        "output": args.out,
-        "chapters": output.chapters.len(),
-        "failed_windows": output.stats.failed_windows,
-        "elapsed_seconds": started.elapsed().as_secs_f64(),
-    }));
+    done(
+        args,
+        json!({
+            "event": "done",
+            "output": args.out,
+            "chapters": output.chapters.len(),
+            "failed_windows": output.stats.failed_windows,
+            "elapsed_seconds": started.elapsed().as_secs_f64(),
+        }),
+    );
     Ok(())
 }
 
@@ -288,23 +363,22 @@ fn run_compare(args: &Args) -> Result<()> {
             stats: CompareStats::default(),
         }
     } else {
-        let t = Instant::now();
-        let backend = init_backend()?;
-        let model = load_model(&backend, &args.model, args.cpu)?;
-        let chat = LlamaChat::new(&backend, &model, args.ctx, args.threads, !args.kv_f16)?;
-        let mut chat = FitContext::new(chat, args.ctx as usize);
-        event(json!({"event": "model_loaded", "seconds": t.elapsed().as_secs_f64()}));
-        compare(&mut chat, &input, &mut percent_events())?
+        with_chat(args, true, |chat| {
+            compare(chat, &input, &mut percent_events())
+        })?
     };
     fsio::save_json(&args.out, &output)?;
 
-    event(json!({
-        "event": "done",
-        "output": args.out,
-        "picked": output.stats.picked,
-        "failed": output.stats.failed,
-        "elapsed_seconds": started.elapsed().as_secs_f64(),
-    }));
+    done(
+        args,
+        json!({
+            "event": "done",
+            "output": args.out,
+            "picked": output.stats.picked,
+            "failed": output.stats.failed,
+            "elapsed_seconds": started.elapsed().as_secs_f64(),
+        }),
+    );
     Ok(())
 }
 
@@ -382,14 +456,10 @@ fn run_refine(args: &Args) -> Result<()> {
         }
     }
 
-    let t = Instant::now();
-    let backend = init_backend()?;
-    let model = load_model(&backend, &args.model, args.cpu)?;
-    let chat = LlamaChat::new(&backend, &model, args.ctx, args.threads, !args.kv_f16)?;
-    event(json!({"event": "model_loaded", "seconds": t.elapsed().as_secs_f64()}));
-
-    let mut refiner = Refiner::new(chat, &category, &labels, glossary, input.about.clone());
-    let mut output = refiner.refine(&input.utterances, args.chunk_lines, &mut percent_events())?;
+    let mut output = with_chat(args, false, |chat| {
+        let mut refiner = Refiner::new(chat, &category, &labels, glossary, input.about.clone());
+        refiner.refine(&input.utterances, args.chunk_lines, &mut percent_events())
+    })?;
     restore_untouched(&mut output.utterances, &input.utterances, &original);
 
     if let Some(dir) = args.out.parent().filter(|d| !d.as_os_str().is_empty()) {
@@ -398,15 +468,18 @@ fn run_refine(args: &Args) -> Result<()> {
     std::fs::write(&args.out, serde_json::to_string_pretty(&output)?)
         .with_context(|| format!("writing {}", args.out.display()))?;
 
-    event(json!({
-        "event": "done",
-        "output": args.out,
-        "text_edits": output.stats.text_edits,
-        "speaker_edits": output.stats.speaker_edits,
-        "rejected": output.stats.rejected,
-        "skipped": output.stats.skipped,
-        "elapsed_seconds": started.elapsed().as_secs_f64(),
-    }));
+    done(
+        args,
+        json!({
+            "event": "done",
+            "output": args.out,
+            "text_edits": output.stats.text_edits,
+            "speaker_edits": output.stats.speaker_edits,
+            "rejected": output.stats.rejected,
+            "skipped": output.stats.skipped,
+            "elapsed_seconds": started.elapsed().as_secs_f64(),
+        }),
+    );
     Ok(())
 }
 
@@ -439,6 +512,34 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn the_openrouter_engine_needs_no_model_file_but_a_model_id_and_a_key() {
+        let remote = |extra: &[&str]| {
+            let base = [
+                "llm-worker",
+                "--engine",
+                "openrouter",
+                "--input",
+                "i",
+                "--out",
+                "o",
+            ];
+            Args::parse_from(base.iter().chain(extra))
+        };
+        assert_eq!(args(&[]).engine, Engine::Local);
+        let a = remote(&["--remote-model", "openai/gpt-4o-mini"]);
+        assert_eq!((a.engine, a.model.as_deref()), (Engine::Openrouter, None));
+
+        let start = |a: &Args| with_chat(a, true, |_| Ok(())).unwrap_err().to_string();
+        assert!(start(&remote(&[])).contains("--remote-model is needed"));
+        // SAFETY: no other test in this process reads or writes this variable
+        unsafe { std::env::remove_var(engine::openrouter::ENV_KEY) };
+        let no_key = start(&remote(&["--remote-model", "x/y"]));
+        assert!(no_key.contains("did not accept the API key"), "{no_key}");
+        let local_without_file = Args::parse_from(["llm-worker", "--input", "i", "--out", "o"]);
+        assert!(start(&local_without_file).contains("--model is needed"));
     }
 
     #[test]

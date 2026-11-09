@@ -6,6 +6,7 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use crate::i18n::tr;
 use engine::chapters::transcript_lines;
 use engine::diff::{DiffKind, DiffSpan, diff_words};
 use engine::lang::{clean_separators, isolate_rtl, language};
@@ -276,7 +277,7 @@ fn load_chapters(paths: &ProjectPaths, t: &Transcript, set: &mut TrackSet) {
     }
     let Ok(file) = engine::fsio::load_json::<ChaptersFile>(&path) else {
         set.problems
-            .push("The chapters couldn't be read.".to_string());
+            .push(tr!("The chapters couldn't be read.").to_string());
         return;
     };
     set.chapters_stale = file.source_hash != source_hash(&transcript_lines(t));
@@ -300,7 +301,7 @@ pub fn load_tracks(paths: &ProjectPaths) -> TrackSet {
         }
         Err(_) => set
             .problems
-            .push("The original subtitles couldn't be read.".to_string()),
+            .push(tr!("The original subtitles couldn't be read.").to_string()),
     }
     let names = std::fs::read_dir(&paths.dir)
         .into_iter()
@@ -312,7 +313,7 @@ pub fn load_tracks(paths: &ProjectPaths) -> TrackSet {
             Ok(file) => set.tracks.push(translation_track(&lang, &file)),
             Err(_) => set
                 .problems
-                .push(format!("The {lang} translation couldn't be read.")),
+                .push(tr!("The {lang} translation couldn't be read.")),
         }
     }
     set

@@ -17,11 +17,10 @@ use engine::project::{
 };
 use engine::subparse::{self, Decoded, Parsed};
 use iced::widget::text::Wrapping;
-use iced::widget::{
-    Column, column, combo_box, container, pick_list, row, scrollable, space, text, text_editor,
-};
+use iced::widget::{Column, combo_box, pick_list, scrollable, space, text_editor};
 use iced::{Alignment, Color, Element, Length, Task};
 
+use crate::i18n::{column, container, row, text, tr};
 use crate::icons;
 use crate::out::{JobKind, JobRef, Out, TranslateSource, content_align};
 use crate::theme::{self, Tokens};
@@ -72,7 +71,7 @@ pub struct EncodingChoice(Option<&'static str>);
 
 impl fmt::Display for EncodingChoice {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.0.unwrap_or("Detect automatically"))
+        f.write_str(self.0.unwrap_or(tr!("Detect automatically")))
     }
 }
 
@@ -105,7 +104,7 @@ impl Preview {
                 0,
                 ImportWarning {
                     line: None,
-                    message: "Some bytes did not fit this encoding and were replaced.".into(),
+                    message: tr!("Some bytes did not fit this encoding and were replaced.").into(),
                 },
             );
         }
@@ -279,8 +278,8 @@ fn close(state: &mut State) {
 
 fn read_file(state: &mut State, path: PathBuf) -> Task<Msg> {
     if !has_subtitle_extension(&path) {
-        state.error = Some(format!(
-            "Choose a subtitle file: {}.",
+        state.error = Some(tr!(
+            "Choose a subtitle file: {0}.",
             SUB_EXTENSIONS.join(", ")
         ));
         return Task::none();
@@ -313,7 +312,7 @@ fn show_file(state: &mut State, name: String, bytes: Arc<Vec<u8>>) {
 fn show_paste(state: &mut State) {
     let pasted = state.paste.text();
     if pasted.trim().is_empty() {
-        state.error = Some("Paste subtitle text first.".into());
+        state.error = Some(tr!("Paste subtitle text first.").into());
         return;
     }
     state.bytes = None;
@@ -340,7 +339,7 @@ fn apply_encoding(state: &mut State, choice: EncodingChoice) {
             let name = state.preview.as_ref().and_then(|p| p.source_name.clone());
             show_decoded(state, name, decoded);
         }
-        None => state.error = Some("That encoding is not available.".into()),
+        None => state.error = Some(tr!("That encoding is not available.").into()),
     }
 }
 
@@ -492,14 +491,14 @@ fn save_import(paths: &ProjectPaths, mut file: ImportFile) -> Result<String, Str
 
 fn read_limited(path: &Path, limit: u64) -> Result<Vec<u8>, String> {
     let name = path.display();
-    let meta = std::fs::metadata(path).map_err(|e| format!("Could not read {name}: {e}"))?;
+    let meta = std::fs::metadata(path).map_err(|e| tr!("Could not read {name}: {e}"))?;
     if !meta.is_file() {
-        return Err(format!("{name} is not a file."));
+        return Err(tr!("{name} is not a file."));
     }
     if meta.len() > limit {
-        return Err(format!("{name} is too large to be a subtitle file."));
+        return Err(tr!("{name} is too large to be a subtitle file."));
     }
-    std::fs::read(path).map_err(|e| format!("Could not read {name}: {e}"))
+    std::fs::read(path).map_err(|e| tr!("Could not read {name}: {e}"))
 }
 
 fn has_subtitle_extension(path: &Path) -> bool {
@@ -570,7 +569,7 @@ fn format_name(format: SubFormat) -> &'static str {
         SubFormat::Srt => "SRT",
         SubFormat::Vtt => "VTT",
         SubFormat::Ass => "ASS",
-        SubFormat::Unknown => "Not recognised",
+        SubFormat::Unknown => tr!("Not recognised"),
     }
 }
 
@@ -611,13 +610,13 @@ pub(crate) async fn on_thread<T: Send + 'static>(
         let _ = tx.send(work());
     });
     rx.await
-        .unwrap_or_else(|_| Err("The background task stopped unexpectedly.".to_string()))
+        .unwrap_or_else(|_| Err(tr!("The background task stopped unexpectedly.").to_string()))
 }
 
 async fn pick_file() -> Option<PathBuf> {
     rfd::AsyncFileDialog::new()
-        .set_title("Import subtitles")
-        .add_filter("Subtitles", SUB_EXTENSIONS)
+        .set_title(tr!("Import subtitles"))
+        .add_filter(tr!("Subtitles"), SUB_EXTENSIONS)
         .pick_file()
         .await
         .map(|f| f.path().to_path_buf())
@@ -627,7 +626,7 @@ async fn pick_file() -> Option<PathBuf> {
 
 pub fn view(state: &State, t: Tokens) -> Element<'_, Msg> {
     let header = row![
-        text("Import subtitles").size(18).color(t.text),
+        text(tr!("Import subtitles")).size(18).color(t.text),
         space::horizontal(),
         button(icons::icon(icons::X, 16.0, t.text))
             .padding(8)
@@ -665,7 +664,7 @@ fn source_view(state: &State, t: Tokens) -> Element<'_, Msg> {
     let pick = button(
         row![
             icons::icon(icons::FOLDER, 15.0, t.text),
-            text("Choose file").size(13)
+            text(tr!("Choose file")).size(13)
         ]
         .spacing(6)
         .align_y(Alignment::Center),
@@ -675,9 +674,9 @@ fn source_view(state: &State, t: Tokens) -> Element<'_, Msg> {
     .on_press_maybe((!state.saving).then_some(Msg::PickFile));
 
     let hint = if state.reading {
-        "Reading the file…"
+        tr!("Reading the file…")
     } else {
-        "SRT, VTT or ASS. You can also drop a file here, or paste below."
+        tr!("SRT, VTT or ASS. You can also drop a file here, or paste below.")
     };
 
     column![
@@ -685,12 +684,12 @@ fn source_view(state: &State, t: Tokens) -> Element<'_, Msg> {
             .spacing(10)
             .align_y(Alignment::Center),
         text_editor(&state.paste)
-            .placeholder("Paste subtitle text")
+            .placeholder(tr!("Paste subtitle text"))
             .on_action(Msg::PasteEdit)
             .height(Length::Fixed(110.0))
             .size(13)
             .padding(9),
-        button(text("Preview pasted text").size(13))
+        button(text(tr!("Preview pasted text")).size(13))
             .padding([6, 12])
             .style(theme::outline_btn(t))
             .on_press_maybe((!state.saving).then_some(Msg::PreviewPaste)),
@@ -706,8 +705,8 @@ fn preview_view<'a>(state: &'a State, preview: &'a Preview, t: Tokens) -> Elemen
             .style(theme::chip(color))
     };
     let count = match preview.cues.len() {
-        1 => "1 cue".to_string(),
-        n => format!("{n} cues"),
+        1 => tr!("1 cue").to_string(),
+        n => tr!("{n} cues"),
     };
     let count_color = if preview.cues.is_empty() { t.bad } else { t.ok };
     let format_color = if preview.format == SubFormat::Unknown {
@@ -728,7 +727,7 @@ fn preview_view<'a>(state: &'a State, preview: &'a Preview, t: Tokens) -> Elemen
         options.extend(ENCODINGS.iter().map(|e| EncodingChoice(Some(e))));
         facts = facts.push(space::horizontal());
         facts = facts.push(
-            text(format!("Read as {}", preview.encoding))
+            text(tr!("Read as {0}", preview.encoding))
                 .size(12)
                 .color(t.muted),
         );
@@ -739,7 +738,7 @@ fn preview_view<'a>(state: &'a State, preview: &'a Preview, t: Tokens) -> Elemen
                 .style(theme::pick(t)),
         );
     } else {
-        facts = facts.push(chip("Pasted".to_string(), t.muted));
+        facts = facts.push(chip(tr!("Pasted").to_string(), t.muted));
     }
 
     let mut col = Column::new().spacing(8).push(facts);
@@ -749,25 +748,21 @@ fn preview_view<'a>(state: &'a State, preview: &'a Preview, t: Tokens) -> Elemen
 
     if preview.cues.is_empty() {
         col = col.push(
-            text("No subtitle cues found in this text.")
+            text(tr!("No subtitle cues found in this text."))
                 .size(13)
                 .color(t.bad),
         );
     }
     for w in preview.warnings.iter().take(PREVIEW_WARNINGS) {
         let line = match w.line {
-            Some(n) => format!("Line {n}: {}", w.message),
+            Some(n) => tr!("Line {n}: {0}", w.message),
             None => w.message.clone(),
         };
         col = col.push(content_text(&line, 12.0, t.warn));
     }
     if preview.warnings.len() > PREVIEW_WARNINGS {
         let more = preview.warnings.len() - PREVIEW_WARNINGS;
-        col = col.push(
-            text(format!("and {more} more warnings"))
-                .size(12)
-                .color(t.warn),
-        );
+        col = col.push(text(tr!("and {more} more warnings")).size(12).color(t.warn));
     }
     for cue in preview.cues.iter().take(PREVIEW_CUES) {
         col = col.push(
@@ -794,10 +789,14 @@ fn action_view(state: &State, t: Tokens) -> Element<'_, Msg> {
             .on_press_maybe(enabled.then_some(Msg::Action(action)))
     };
     let choices = row![
-        seg("Translate", Action::Translate, true),
-        seg("Compare with transcript", Action::CompareTranscript, true),
+        seg(tr!("Translate"), Action::Translate, true),
         seg(
-            "Compare with translation",
+            tr!("Compare with transcript"),
+            Action::CompareTranscript,
+            true
+        ),
+        seg(
+            tr!("Compare with translation"),
             Action::CompareTranslation,
             !state.translations.is_empty()
         ),
@@ -808,7 +807,7 @@ fn action_view(state: &State, t: Tokens) -> Element<'_, Msg> {
         Action::Translate => {
             let picker = combo_box(
                 &state.targets,
-                "Target language (type to search)",
+                tr!("Target language (type to search)"),
                 state.target.as_ref(),
                 Msg::Target,
             )
@@ -821,13 +820,13 @@ fn action_view(state: &State, t: Tokens) -> Element<'_, Msg> {
                 column![
                     picker,
                     text(
-                        "This result already has a translation to that language. Translating this \
+                        tr!("This result already has a translation to that language. Translating this \
                          file replaces it and its saved files. Your edits stay only on lines with \
-                         the same source text."
+                         the same source text.")
                     )
                     .size(12)
                     .color(t.warn),
-                    button(text("Replace the existing translation").size(13))
+                    button(text(tr!("Replace the existing translation")).size(13))
                         .padding([7, 12])
                         .style(theme::segment(t, state.overwrite_confirmed))
                         .on_press(Msg::ConfirmOverwrite(!state.overwrite_confirmed)),
@@ -839,7 +838,7 @@ fn action_view(state: &State, t: Tokens) -> Element<'_, Msg> {
             }
         }
         Action::CompareTranscript => {
-            text("The AI picks the better line for each moment. You review its picks before anything is saved.")
+            text(tr!("The AI picks the better line for each moment. You review its picks before anything is saved."))
                 .size(12)
                 .color(t.muted)
                 .into()
@@ -860,10 +859,10 @@ fn action_view(state: &State, t: Tokens) -> Element<'_, Msg> {
 
 fn footer(state: &State, t: Tokens) -> Element<'_, Msg> {
     let label = match state.action {
-        Action::Translate => "Add to queue: translate",
-        Action::CompareTranscript | Action::CompareTranslation => "Add to queue: compare",
+        Action::Translate => tr!("Add to queue: translate"),
+        Action::CompareTranscript | Action::CompareTranslation => tr!("Add to queue: compare"),
     };
-    let cancel = button(text("Cancel").size(13))
+    let cancel = button(text(tr!("Cancel")).size(13))
         .padding([8, 12])
         .style(theme::outline_btn(t))
         .on_press_maybe((!state.saving).then_some(Msg::Close));

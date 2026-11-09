@@ -17,7 +17,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, mpsc};
 
 use crate::export::{Encoder, ExportOptions, SubtitleFormat};
+use crate::i18n::{tr, trn};
 use engine::cuts::Cut;
+use engine::diar::DiarResult;
 use engine::fsio;
 use engine::profiles::{GlossaryTerm, Profile};
 use engine::project::{CueStatus, ProjectMeta, ProjectPaths, TimedText, TranslationFile};
@@ -26,6 +28,7 @@ use engine::subtitles::{
     Cue, SubtitleOptions, build_cues, mark_rtl, mark_rtl_text, to_srt, to_vtt, wrap,
 };
 use engine::transcript::{AsrResult, SpeakerTurn, Transcript};
+use engine::voices::VoiceLibrary;
 use serde_json::{Value, json};
 
 #[derive(Clone, Debug, Default)]
@@ -45,8 +48,36 @@ pub struct JobInput {
     pub asr_model: PathBuf,
     pub vad_model: PathBuf,
     pub diar_models: Option<(PathBuf, PathBuf)>,
-    pub llm_model: Option<PathBuf>,
+    /// The cleanup engine; `None` skips the cleanup.
+    pub llm_model: Option<LlmEngine>,
     pub glossary: Option<PathBuf>,
+    /// The open project's known voices; `None` for an unsaved project, which has none.
+    pub known_voices: Option<VoiceLibrary>,
+}
+
+/// Fills the empty entries of `names` with the known voices that clearly match the speakers in the diarization
+/// result at `diar_out`. Names typed by the user stay. Returns the names it filled in.
+fn known_names(library: &VoiceLibrary, diar_out: &Path, names: &mut Vec<String>) -> Vec<String> {
+    let Ok(result) = DiarResult::load(diar_out) else {
+        return Vec::new();
+    };
+    let mut filled = Vec::new();
+    for (i, found) in library
+        .match_speakers(&result.speakers, &result.embedding_model)
+        .into_iter()
+        .enumerate()
+    {
+        let Some(name) = found else { continue };
+        if names.len() <= i {
+            names.resize(i + 1, String::new());
+        }
+        // a name the user typed is never replaced, nor used twice
+        if names[i].trim().is_empty() && !names.iter().any(|n| n.trim() == name) {
+            names[i] = name.clone();
+            filled.push(name);
+        }
+    }
+    filled
 }
 
 #[derive(Debug, Clone)]
@@ -183,12 +214,26 @@ pub(crate) fn run_worker(
     log: &Path,
     on_event: &mut dyn FnMut(&Value),
 ) -> Result<Value, String> {
+    run_worker_with_env(exe, args, &[], log, on_event)
+}
+
+/// [`run_worker`] with extra environment variables, for what must not go on a command line (a key).
+pub(crate) fn run_worker_with_env(
+    exe: &Path,
+    args: &[String],
+    env: &[(&str, String)],
+    log: &Path,
+    on_event: &mut dyn FnMut(&Value),
+) -> Result<Value, String> {
     let name = exe
         .file_stem()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_default();
     let mut cmd = Command::new(exe);
     cmd.args(args).stdout(Stdio::piped());
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
     // workers are separate programs: hand them the ffmpeg this app found (picked, downloaded or system-wide)
     if let Some(ff) = engine::audio::find_ffmpeg() {
         cmd.env("VIPR_FFMPEG", ff);
@@ -207,9 +252,9 @@ pub(crate) fn run_worker(
     }
     let mut child = cmd
         .spawn()
-        .map_err(|e| format!("could not start {name}: {e}"))?;
+        .map_err(|e| tr!("could not start {name}: {e}"))?;
     let tracked = Tracked::new(child.id());
-    let stdout = child.stdout.take().ok_or("no worker output")?;
+    let stdout = child.stdout.take().ok_or(tr!("no worker output"))?;
 
     let mut done: Option<Value> = None;
     let mut error: Option<String> = None;
@@ -222,7 +267,7 @@ pub(crate) fn run_worker(
                 error = Some(
                     v.get("message")
                         .and_then(Value::as_str)
-                        .unwrap_or("unknown error")
+                        .unwrap_or(tr!("unknown error"))
                         .to_string(),
                 )
             }
@@ -240,13 +285,82 @@ pub(crate) fn run_worker(
         return Err(e);
     }
     if !status.success() {
-        return Err(format!(
-            "{name} stopped unexpectedly (exit code {:?}); details: {}",
+        return Err(tr!(
+            "{name} stopped unexpectedly (exit code {0:?}); details: {1}",
             status.code(),
             log.display()
         ));
     }
-    done.ok_or_else(|| format!("{name} finished without a result"))
+    done.ok_or_else(|| tr!("{name} finished without a result"))
+}
+
+/// Which model an AI job runs on.
+#[derive(Debug, Clone, PartialEq)]
+pub enum LlmEngine {
+    /// A GGUF file on this computer.
+    Local(PathBuf),
+    /// A model on OpenRouter, by id. The key is read from the credential store as the worker starts.
+    OpenRouter { model: String, no_training: bool },
+}
+
+/// `llm-worker` arguments, and environment variables to start it with.
+pub type WorkerSetup = (Vec<String>, Vec<(&'static str, String)>);
+
+/// The context `llm-worker` assumes for an OpenRouter model: a ceiling for its chunks, which stay as small as the
+/// local model's; a model with less room refuses an oversized chunk, which is then split.
+const REMOTE_CTX: u32 = 32_768;
+
+impl LlmEngine {
+    /// `llm-worker` arguments that choose this engine, and the environment it needs (the key, never in arguments).
+    pub fn worker_setup(&self) -> Result<WorkerSetup, String> {
+        match self {
+            LlmEngine::Local(path) => Ok((vec!["--model".into(), s(path)], Vec::new())),
+            LlmEngine::OpenRouter { model, no_training } => {
+                let key = crate::secret::load()?.ok_or(
+                    tr!("no OpenRouter key is saved. Add one in Settings > Cloud AI, or move this job back to this computer."),
+                )?;
+                let args = vec![
+                    "--engine".into(),
+                    "openrouter".into(),
+                    "--remote-model".into(),
+                    model.clone(),
+                    "--ctx".into(),
+                    REMOTE_CTX.to_string(),
+                ];
+                let flag = if *no_training { "1" } else { "0" };
+                let env = vec![
+                    (engine::openrouter::ENV_KEY, key),
+                    (engine::openrouter::ENV_NO_TRAINING, flag.to_string()),
+                ];
+                Ok((args, env))
+            }
+        }
+    }
+
+    /// What the step says while the engine gets ready.
+    pub fn loading_text(&self) -> String {
+        match self {
+            LlmEngine::Local(_) => tr!("Loading the AI model").to_string(),
+            LlmEngine::OpenRouter { model, .. } => {
+                tr!("Sending the text to {model} on OpenRouter")
+            }
+        }
+    }
+}
+
+/// "OpenRouter: 14 requests, 52,300 tokens, $0.0123" from a `done` event, `None` for a local run.
+pub fn remote_spend(done: &Value) -> Option<String> {
+    let r = done.get("remote")?;
+    let tokens =
+        r["prompt_tokens"].as_u64().unwrap_or(0) + r["completion_tokens"].as_u64().unwrap_or(0);
+    let calls = r["calls"].as_u64().unwrap_or(0);
+    let cost = r["cost"].as_f64().unwrap_or(0.0);
+    let model = r["model"].as_str().unwrap_or("OpenRouter");
+    Some(trn!(
+        calls,
+        "{model} on OpenRouter: {n} request, {tokens} tokens, about ${cost:.4}",
+        "{model} on OpenRouter: {n} requests, {tokens} tokens, about ${cost:.4}"
+    ))
 }
 
 pub(crate) fn s(p: &Path) -> String {
@@ -257,27 +371,27 @@ pub(crate) fn s(p: &Path) -> String {
 fn friendly_error(file: &str, raw: &str) -> String {
     let lower = raw.to_lowercase();
     if lower.contains("needs ffmpeg") {
-        format!(
+        tr!(
             "\"{file}\" is in a format ViPr cannot read by itself (for example AVI, WMV, FLV, MPEG-TS, AMR or AC3). \
              Install ffmpeg or put ffmpeg next to vipr (see Settings > More formats), then add the file again."
         )
     } else if lower.contains("ffmpeg could not read") {
-        format!(
+        tr!(
             "ffmpeg could not read the sound in \"{file}\". The file may be damaged or have no audio."
         )
     } else if lower.contains("unsupported audio codec") {
-        format!(
+        tr!(
             "ViPr cannot read the audio in \"{file}\": this audio format is not supported yet. \
              Convert it to MP3, WAV or M4A and add it again."
         )
     } else if lower.contains("no audio track") {
-        format!("\"{file}\" has no audio track, so there is nothing to transcribe.")
+        tr!("\"{file}\" has no audio track, so there is nothing to transcribe.")
     } else if lower.contains("unsupported or damaged file") || lower.contains("too many damaged") {
-        format!(
+        tr!(
             "ViPr cannot open \"{file}\". The file may be damaged, or it is in a format that is not supported."
         )
     } else if lower.contains("no audio could be decoded") {
-        format!("No sound could be read from \"{file}\".")
+        tr!("No sound could be read from \"{file}\".")
     } else {
         raw.to_string()
     }
@@ -380,9 +494,9 @@ pub(crate) fn write_merged_glossary(
     profile: Option<&Profile>,
 ) -> Result<Option<PathBuf>, String> {
     let base = match base {
-        Some(p) => Some(
-            std::fs::read_to_string(p).map_err(|e| format!("cannot read {}: {e}", p.display()))?,
-        ),
+        Some(p) => {
+            Some(std::fs::read_to_string(p).map_err(|e| tr!("cannot read {0}: {e}", p.display()))?)
+        }
         None => None,
     };
     let terms = profile.map_or(&[][..], |p| p.glossary.as_slice());
@@ -428,10 +542,11 @@ pub fn run(input: &JobInput, emit: &mut dyn FnMut(Event)) -> Result<(), String> 
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
     let ProjectPaths { dir, stem } = result_paths(&input.path, &input.out_dir);
-    std::fs::create_dir_all(&dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+    std::fs::create_dir_all(&dir).map_err(|e| tr!("cannot create {0}: {e}", dir.display()))?;
 
-    let asr_exe = find_worker("asr-worker")
-        .ok_or("The speech engine (asr-worker) was not found next to the app.")?;
+    let asr_exe = find_worker("asr-worker").ok_or(tr!(
+        "The speech engine (asr-worker) was not found next to the app."
+    ))?;
     let diar_exe = input
         .diar_models
         .as_ref()
@@ -442,20 +557,20 @@ pub fn run(input: &JobInput, emit: &mut dyn FnMut(Event)) -> Result<(), String> 
         .and_then(|_| find_worker("llm-worker"));
 
     // the steps of this run, and each step's share of the overall progress
-    let mut steps: Vec<(&str, f32)> = vec![("Transcribing speech", 0.55)];
+    let mut steps: Vec<(&str, f32)> = vec![(tr!("Transcribing speech"), 0.55)];
     if diar_exe.is_some() {
-        steps.push(("Detecting speakers", 0.15));
+        steps.push((tr!("Detecting speakers"), 0.15));
     }
     if llm_exe.is_some() {
-        steps.push(("Cleaning up the text", 0.25));
+        steps.push((tr!("Cleaning up the text"), 0.25));
     }
-    steps.push(("Saving files", 0.05));
+    steps.push((tr!("Saving files"), 0.05));
     emit(Event::Plan(steps.iter().map(|s| s.0.to_string()).collect()));
     let mut step = 0usize;
 
     // 1. speech to text
     emit(Event::Step(step));
-    emit(Event::Detail("Reading the audio from the file".into()));
+    emit(Event::Detail(tr!("Reading the audio from the file").into()));
     let asr_json = dir.join(format!("{stem}.asr.json"));
     let mut args = vec![
         "--model".into(),
@@ -533,22 +648,22 @@ pub fn run(input: &JobInput, emit: &mut dyn FnMut(Event)) -> Result<(), String> 
             &mut |v| match v.get("event").and_then(Value::as_str) {
                 Some("audio") => {
                     let secs = v.get("seconds").and_then(Value::as_f64).unwrap_or(0.0);
-                    emit(Event::Detail(format!(
-                        "Audio ready ({}). Loading the speech model",
+                    emit(Event::Detail(tr!(
+                        "Audio ready ({0}). Loading the speech model",
                         engine::transcript::clock(secs)
                     )));
                     start_diar(&mut diar_run);
                 }
-                Some("model_loaded") => {
-                    emit(Event::Detail("Looking for the parts with speech".into()))
-                }
+                Some("model_loaded") => emit(Event::Detail(
+                    tr!("Looking for the parts with speech").into(),
+                )),
                 Some("vad") => {
                     let n = v.get("regions").and_then(Value::as_u64).unwrap_or(0);
                     let sp = v
                         .get("speech_seconds")
                         .and_then(Value::as_f64)
                         .unwrap_or(0.0);
-                    emit(Event::Detail(format!(
+                    emit(Event::Detail(tr!(
                         "Found {n} stretches of speech ({sp:.0} s). Writing down the words"
                     )));
                 }
@@ -573,12 +688,13 @@ pub fn run(input: &JobInput, emit: &mut dyn FnMut(Event)) -> Result<(), String> 
         let mut turns: Option<Vec<SpeakerTurn>> = None;
         if diar.is_none() {
             emit(Event::Note(
-                "Speaker detection is not available; all speech is labelled as one speaker.".into(),
+                tr!("Speaker detection is not available; all speech is labelled as one speaker.")
+                    .into(),
             ));
             return Ok((asr, turns));
         }
         emit(Event::Step(step));
-        emit(Event::Detail("Finding who is speaking when".into()));
+        emit(Event::Detail(tr!("Finding who is speaking when").into()));
         if diar_run.is_none() {
             start_diar(&mut diar_run);
         }
@@ -595,9 +711,9 @@ pub fn run(input: &JobInput, emit: &mut dyn FnMut(Event)) -> Result<(), String> 
         let res = diar_run
             .map(|h| {
                 h.join()
-                    .unwrap_or_else(|_| Err("speaker detection crashed".into()))
+                    .unwrap_or_else(|_| Err(tr!("speaker detection crashed").into()))
             })
-            .unwrap_or_else(|| Err("speaker detection did not start".into()));
+            .unwrap_or_else(|| Err(tr!("speaker detection did not start").into()));
         match res.and_then(|_| std::fs::read_to_string(&diar_out).map_err(|e| e.to_string())) {
             Ok(text) => match serde_json::from_str::<Value>(&text)
                 .ok()
@@ -605,13 +721,15 @@ pub fn run(input: &JobInput, emit: &mut dyn FnMut(Event)) -> Result<(), String> 
             {
                 Some(t) => turns = Some(t),
                 None => emit(Event::Note(
-                    "Speaker detection gave an unreadable result; continuing without speakers."
-                        .into(),
+                    tr!(
+                        "Speaker detection gave an unreadable result; continuing without speakers."
+                    )
+                    .into(),
                 )),
             },
             // a Cancel stops the whole run, not just this step
             Err(e) if CANCELLED.load(Ordering::SeqCst) => return Err(e),
-            Err(e) => emit(Event::Note(format!(
+            Err(e) => emit(Event::Note(tr!(
                 "Speaker detection failed ({e}); continuing without speakers."
             ))),
         }
@@ -619,6 +737,18 @@ pub fn run(input: &JobInput, emit: &mut dyn FnMut(Event)) -> Result<(), String> 
         Ok((asr, turns))
     })?;
     drop(shared_audio);
+
+    // known voices of a saved project name the speakers the user left unnamed
+    let mut speaker_names = input.about.speaker_names.clone();
+    if let (Some(library), Some(_)) = (&input.known_voices, &turns) {
+        let recognised = known_names(library, &diar_out, &mut speaker_names);
+        if !recognised.is_empty() {
+            emit(Event::Note(tr!(
+                "Recognised known voices: {0}.",
+                recognised.join(", ")
+            )));
+        }
+    }
 
     let mut transcript = Transcript::build(
         &input
@@ -628,55 +758,51 @@ pub fn run(input: &JobInput, emit: &mut dyn FnMut(Event)) -> Result<(), String> 
             .unwrap_or_default(),
         &asr,
         turns.as_deref(),
-        &input.about.speaker_names,
+        &speaker_names,
     );
 
     // 3. AI cleanup (optional)
-    if let (Some(exe), Some(model)) = (&llm_exe, &input.llm_model) {
+    if let (Some(exe), Some(llm)) = (&llm_exe, &input.llm_model) {
         emit(Event::Step(step));
-        emit(Event::Detail("Loading the cleanup model".into()));
+        emit(Event::Detail(llm.loading_text()));
         let llm_in = dir.join(format!("{stem}.llm-in.json"));
         let llm_out = dir.join(format!("{stem}.llm-out.json"));
-        let names: serde_json::Map<String, Value> = input
-            .about
-            .speaker_names
+        let names: serde_json::Map<String, Value> = speaker_names
             .iter()
             .enumerate()
             .filter(|(_, n)| !n.trim().is_empty())
-            .map(|(i, n)| (format!("Speaker {}", i + 1), json!(n.trim())))
+            .map(|(i, n)| (format!("Speaker {0}", i + 1), json!(n.trim())))
             .collect();
         let payload = json!({
             "utterances": transcript.utterances.iter().map(|u| json!({
-                "id": u.id, "start": u.start, "speaker": format!("Speaker {}", u.speaker + 1), "text": u.raw_text,
+                "id": u.id, "start": u.start, "speaker": format!("Speaker {0}", u.speaker + 1), "text": u.raw_text,
             })).collect::<Vec<_>>(),
             "about": { "description": input.about.description, "speaker_names": names, "category": input.about.category },
         });
         std::fs::write(&llm_in, serde_json::to_string(&payload).unwrap_or_default())
             .map_err(|e| e.to_string())?;
-        let mut args = vec![
-            "--model".into(),
-            s(model),
-            "--input".into(),
-            s(&llm_in),
-            "--out".into(),
-            s(&llm_out),
-        ];
-        if let Some(g) = &input.glossary {
-            args.extend(["--glossary".into(), s(g)]);
-        }
-        let res = run_worker(exe, &args, &dir.join("llm-worker.log"), &mut |v| {
-            match v.get("event").and_then(Value::as_str) {
-                // said as soon as the model is ready: the first progress comes only after a whole batch of lines
-                Some("model_loaded") => emit(Event::Detail(
-                    "Fixing misheard words and punctuation, a few lines at a time".into(),
-                )),
-                Some("progress") => emit(Event::Progress {
-                    step: pct_of(v),
-                    overall: overall_progress(&steps, step, pct_of(v)),
-                }),
-                _ => {}
+        let res = llm.worker_setup().and_then(|(mut args, env)| {
+            args.extend(["--input".into(), s(&llm_in), "--out".into(), s(&llm_out)]);
+            if let Some(g) = &input.glossary {
+                args.extend(["--glossary".into(), s(g)]);
             }
+            run_worker_with_env(exe, &args, &env, &dir.join("llm-worker.log"), &mut |v| {
+                match v.get("event").and_then(Value::as_str) {
+                    // said as soon as the model is ready: the first progress comes only after a whole batch of lines
+                    Some("model_loaded") => emit(Event::Detail(
+                        tr!("Fixing misheard words and punctuation, a few lines at a time").into(),
+                    )),
+                    Some("progress") => emit(Event::Progress {
+                        step: pct_of(v),
+                        overall: overall_progress(&steps, step, pct_of(v)),
+                    }),
+                    _ => {}
+                }
+            })
         });
+        if let Some(spend) = res.as_ref().ok().and_then(remote_spend) {
+            emit(Event::Note(tr!("Text cleanup used {spend}.")));
+        }
         match res.and_then(|_| std::fs::read_to_string(&llm_out).map_err(|e| e.to_string())) {
             Ok(text) => {
                 let v: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
@@ -699,13 +825,13 @@ pub fn run(input: &JobInput, emit: &mut dyn FnMut(Event)) -> Result<(), String> 
                     .unwrap_or_default();
                 if refined.is_empty() {
                     emit(Event::Note(
-                        "The text cleanup returned nothing; keeping the original text.".into(),
+                        tr!("The text cleanup returned nothing; keeping the original text.").into(),
                     ));
                 } else {
                     transcript.apply_refined(&refined);
                 }
             }
-            Err(e) => emit(Event::Note(format!(
+            Err(e) => emit(Event::Note(tr!(
                 "Text cleanup failed ({e}); keeping the original text."
             ))),
         }
@@ -714,12 +840,14 @@ pub fn run(input: &JobInput, emit: &mut dyn FnMut(Event)) -> Result<(), String> 
 
     // 4. write the files
     emit(Event::Step(step));
-    emit(Event::Detail("Writing .txt, .srt, .vtt and .json".into()));
+    emit(Event::Detail(
+        tr!("Writing .txt, .srt, .vtt and .json").into(),
+    ));
     let outputs = write_outputs(&transcript, &dir, &stem)?;
     let paths = ProjectPaths::new(dir, stem);
     // only Open result needs this, and it can ask for the media instead
     if let Err(e) = ProjectMeta::new(&input.path, &paths.stem).save(&paths.project()) {
-        emit(Event::Note(format!(
+        emit(Event::Note(tr!(
             "Could not save the link to the media file ({e}); Open result will ask where it is."
         )));
     }
@@ -750,7 +878,7 @@ pub fn write_outputs(t: &Transcript, dir: &Path, stem: &str) -> Result<Vec<PathB
         match text {
             None => t.save(&path).map_err(|e| e.to_string())?,
             Some(body) => fsio::write_atomic(&path, body.as_bytes())
-                .map_err(|e| format!("cannot write {}: {e}", path.display()))?,
+                .map_err(|e| tr!("cannot write {0}: {e}", path.display()))?,
         }
         out.push(path);
     }
@@ -844,10 +972,10 @@ pub fn export_with(
     let subs = work_dir.join(name.as_deref().unwrap_or(EXPORT_SUBTITLES));
     if let Some((text, _)) = subtitles {
         fsio::write_atomic(&subs, text.as_bytes())
-            .map_err(|e| format!("cannot write the subtitles: {e}"))?;
+            .map_err(|e| tr!("cannot write the subtitles: {e}"))?;
     }
-    let part = out.with_extension(format!("{}.part", options.extension()));
-    let mut result = Err("no encoder could run".to_string());
+    let part = out.with_extension(format!("{0}.part", options.extension()));
+    let mut result = Err(tr!("no encoder could run").to_string());
     for video in options.video_attempts() {
         let args = args(&video, name.as_deref(), &part);
         result = run_ffmpeg(ffmpeg, work_dir, &args, out_seconds, log, on_progress);
@@ -857,12 +985,13 @@ pub fn export_with(
     }
     let _ = std::fs::remove_file(&subs);
     match result {
-        Ok(()) => std::fs::rename(&part, out)
-            .map_err(|e| format!("could not save {} ({e})", out.display())),
+        Ok(()) => {
+            std::fs::rename(&part, out).map_err(|e| tr!("could not save {0} ({e})", out.display()))
+        }
         Err(e) if options.encoder == Encoder::Gpu && e != "Cancelled" => {
             let _ = std::fs::remove_file(&part);
-            Err(format!(
-                "the graphics card could not make {} video here. Choose Auto or Processor. ({e})",
+            Err(tr!(
+                "the graphics card could not make {0} video here. Choose Auto or Processor. ({e})",
                 options.codec.label()
             ))
         }
@@ -875,11 +1004,10 @@ pub fn export_with(
 
 /// One frame of `media` at `at` seconds with the ASS subtitles `ass` drawn on, as PNG bytes about 960 pixels wide.
 pub fn preview_frame(ffmpeg: &Path, media: &Path, ass: &str, at: f64) -> Result<Vec<u8>, String> {
-    let dir = std::env::temp_dir().join(format!("vipr-preview-{}", std::process::id()));
-    std::fs::create_dir_all(&dir)
-        .map_err(|e| format!("cannot make a folder for the preview: {e}"))?;
+    let dir = std::env::temp_dir().join(format!("vipr-preview-{0}", std::process::id()));
+    std::fs::create_dir_all(&dir).map_err(|e| tr!("cannot make a folder for the preview: {e}"))?;
     fsio::write_atomic(&dir.join("preview.ass"), ass.as_bytes())
-        .map_err(|e| format!("cannot write the preview subtitles: {e}"))?;
+        .map_err(|e| tr!("cannot write the preview subtitles: {e}"))?;
     let mut cmd = Command::new(ffmpeg);
     // seeking before the input is fast, and -copyts keeps the original times the subtitles are matched against
     cmd.current_dir(&dir)
@@ -898,18 +1026,18 @@ pub fn preview_frame(ffmpeg: &Path, media: &Path, ass: &str, at: f64) -> Result<
     }
     let out = cmd
         .output()
-        .map_err(|e| format!("could not start ffmpeg: {e}"))?;
+        .map_err(|e| tr!("could not start ffmpeg: {e}"))?;
     let _ = std::fs::remove_dir_all(&dir);
     if out.status.success() && !out.stdout.is_empty() {
         return Ok(out.stdout);
     }
     let why = String::from_utf8_lossy(&out.stderr);
     if why.contains("matches no streams") {
-        return Err("this recording has no picture to preview on.".into());
+        return Err(tr!("this recording has no picture to preview on.").into());
     }
-    Err(format!(
-        "ffmpeg could not make the preview ({})",
-        engine::lang::clean_separators(why.lines().last().unwrap_or("no reason given").trim())
+    Err(tr!(
+        "ffmpeg could not make the preview ({0})",
+        engine::lang::clean_separators(why.lines().last().unwrap_or(tr!("no reason given")).trim())
     ))
 }
 
@@ -937,7 +1065,7 @@ fn run_ffmpeg(
     }
     let mut child = cmd
         .spawn()
-        .map_err(|e| format!("could not start ffmpeg: {e}"))?;
+        .map_err(|e| tr!("could not start ffmpeg: {e}"))?;
     let tracked = Tracked::new(child.id());
     if let Some(stdout) = child.stdout.take() {
         for line in BufReader::new(stdout).lines().map_while(Result::ok) {
@@ -960,10 +1088,12 @@ fn run_ffmpeg(
     }
     let details = std::fs::read_to_string(log).unwrap_or_default();
     if details.contains("matches no streams") || details.contains("does not contain any stream") {
-        return Err("this recording has no picture or no sound for this kind of export.".into());
+        return Err(
+            tr!("this recording has no picture or no sound for this kind of export.").into(),
+        );
     }
-    Err(format!(
-        "ffmpeg could not make the file (exit code {:?}); details: {}",
+    Err(tr!(
+        "ffmpeg could not make the file (exit code {0:?}); details: {1}",
         status.code(),
         log.display()
     ))
@@ -998,7 +1128,7 @@ fn cue_text(text: &str) -> String {
 /// One line for a `.txt` file: `[HH:MM:SS] text`.
 fn txt_line(start: f64, text: &str) -> String {
     let flat = text.split('\n').collect::<Vec<_>>().join(" ");
-    format!("[{}] {flat}\n", engine::transcript::clock(start))
+    format!("[{0}] {flat}\n", engine::transcript::clock(start))
 }
 
 /// A translation's cues as saved files show them. `[untranslated]` is added here and never stored. A
@@ -1042,7 +1172,7 @@ fn write_subtitle_files(
     ] {
         let path = path_for(ext);
         fsio::write_atomic(&path, body.as_bytes())
-            .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+            .map_err(|e| tr!("cannot write {0}: {e}", path.display()))?;
         out.push(path);
     }
     Ok(out)
@@ -1231,7 +1361,46 @@ mod tests {
             diar_models: None,
             llm_model: None,
             glossary,
+            known_voices: None,
         }
+    }
+
+    #[test]
+    fn known_voices_fill_only_the_names_left_empty() {
+        let dir = std::env::temp_dir().join(format!("vipr-known-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let turns = dir.join("a.turns.json");
+        let model = "cam.onnx";
+        let voice = |x: f32, y: f32| {
+            let len = (x * x + y * y).sqrt();
+            engine::diar::VoicePrint {
+                print: vec![x / len, y / len],
+                seconds: 30.0,
+            }
+        };
+        let result = engine::diar::DiarResult {
+            num_speakers: 3,
+            audio_seconds: 90.0,
+            elapsed_seconds: 1.0,
+            turns: Vec::new(),
+            embedding_model: model.into(),
+            speakers: vec![voice(1.0, 0.0), voice(0.0, 1.0), voice(1.0, 1.0)],
+        };
+        engine::fsio::save_json(&turns, &result).unwrap();
+        let mut library = VoiceLibrary::default();
+        library
+            .remember("Alex", &voice(1.0, 0.02), model, "")
+            .unwrap();
+        library
+            .remember("Sam", &voice(0.02, 1.0), model, "")
+            .unwrap();
+
+        // the user typed a name for speaker 2 already; speaker 3 is nobody we know
+        let mut names = vec![String::new(), "Samuel".to_string()];
+        let filled = known_names(&library, &turns, &mut names);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(names, vec!["Alex".to_string(), "Samuel".to_string()]);
+        assert_eq!(filled, vec!["Alex".to_string()]);
     }
 
     fn profile(prompt: &str, glossary: Vec<GlossaryTerm>) -> Profile {

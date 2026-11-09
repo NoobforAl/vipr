@@ -6,13 +6,14 @@ use std::path::PathBuf;
 use crate::kbutton::button;
 use engine::cuts::{self, Cut, CutsFile};
 use engine::style::{Align, Place, SubtitleStyle};
-use iced::widget::{Column, column, container, image, row, scrollable, slider, space, text};
+use iced::widget::{Column, image, scrollable, slider, space};
 use iced::{Alignment, Element, Length, Task};
 
 use crate::export::{
     AudioFormat, Codec, Container, Encoder, ExportOptions, Kind, Quality, Resolution,
     SubtitleFormat, SubtitleMode,
 };
+use crate::i18n::{column, container, row, text, tr, trn};
 use crate::icons;
 use crate::out::{JobKind, JobRef, Out};
 use crate::theme::{self, Tokens};
@@ -232,7 +233,8 @@ pub fn update(state: &mut State, msg: Msg) -> (Task<Msg>, Out) {
             };
             if replaces_a_recording {
                 state.error = Some(
-                    "The export can't replace the recording itself. Choose another name.".into(),
+                    tr!("The export can't replace the recording itself. Choose another name.")
+                        .into(),
                 );
                 return (Task::none(), Out::None);
             }
@@ -274,10 +276,10 @@ fn file_name(stem: &str, o: &ExportOptions, languages: &[(String, String)]) -> S
         .collect();
     let stem = stem.trim();
     match o.kind {
-        Kind::Video if o.subtitles == SubtitleMode::Off => format!("{stem} (export)"),
-        Kind::Video => format!("{stem} - {language} subtitles"),
+        Kind::Video if o.subtitles == SubtitleMode::Off => tr!("{stem} (export)"),
+        Kind::Video => tr!("{stem} - {language} subtitles"),
         Kind::Subtitles => format!("{stem} - {language}"),
-        Kind::Audio => format!("{stem} (sound)"),
+        Kind::Audio => tr!("{stem} (sound)"),
     }
 }
 
@@ -290,7 +292,7 @@ fn language_name(o: &ExportOptions, languages: &[(String, String)]) -> String {
 
 async fn pick(dir: Option<PathBuf>, name: String, ext: &'static str) -> Option<PathBuf> {
     let mut dialog = rfd::AsyncFileDialog::new()
-        .set_title("Export")
+        .set_title(tr!("Export"))
         .set_file_name(name)
         .add_filter(ext.to_uppercase(), &[ext]);
     if let Some(dir) = dir {
@@ -306,39 +308,35 @@ fn summary(state: &State) -> String {
     let mut parts: Vec<String> = match o.kind {
         Kind::Video => {
             let made_by = match (o.encoder, o.codec.gpu_encoder().is_some() && state.gpu) {
-                (Encoder::Cpu, _) | (Encoder::Auto, false) => "on the processor",
-                (Encoder::Gpu, _) => "on the graphics card",
-                (Encoder::Auto, true) => "on the graphics card, or the processor if it can't",
+                (Encoder::Cpu, _) | (Encoder::Auto, false) => tr!("on the processor"),
+                (Encoder::Gpu, _) => tr!("on the graphics card"),
+                (Encoder::Auto, true) => tr!("on the graphics card, or the processor if it can't"),
             };
-            let mut v = vec![format!(
-                "{} video in {}, {made_by}",
+            let mut v = vec![tr!(
+                "{0} video in {1}, {made_by}",
                 o.container.label(),
                 o.codec.label()
             )];
             v.push(match o.subtitles {
-                SubtitleMode::Burn => format!("{language} subtitles on the picture"),
-                SubtitleMode::Track => format!("{language} subtitles as a track"),
-                SubtitleMode::Off => "no subtitles".to_string(),
+                SubtitleMode::Burn => tr!("{language} subtitles on the picture"),
+                SubtitleMode::Track => tr!("{language} subtitles as a track"),
+                SubtitleMode::Off => tr!("no subtitles").to_string(),
             });
             v
         }
-        Kind::Subtitles => vec![format!(
-            "{language} subtitles as a .{} file",
+        Kind::Subtitles => vec![tr!(
+            "{language} subtitles as a .{0} file",
             o.subtitle_format.extension()
         )],
-        Kind::Audio => vec![format!("the sound as a .{} file", o.extension())],
+        Kind::Audio => vec![tr!("the sound as a .{0} file", o.extension())],
     };
     let removed = cuts::removed(&state.cuts);
     if !state.cuts.is_empty() && o.apply_cuts {
-        parts.push(format!(
-            "{} cut {} left out, {} long",
+        parts.push(trn!(
             state.cuts.len(),
-            if state.cuts.len() == 1 {
-                "part"
-            } else {
-                "parts"
-            },
-            engine::transcript::clock((state.duration - removed).max(0.0))
+            "{n} cut part left out, {length} long",
+            "{n} cut parts left out, {length} long",
+            length = engine::transcript::clock((state.duration - removed).max(0.0))
         ));
     }
     let line = parts.join(" - ");
@@ -355,20 +353,22 @@ fn note(state: &State) -> Option<&'static str> {
         return None;
     }
     match (o.codec, o.encoder) {
-        (Codec::Av1, Encoder::Auto | Encoder::Gpu) => Some(
+        (Codec::Av1, Encoder::Auto | Encoder::Gpu) => Some(tr!(
             "AV1 on the graphics card needs an NVIDIA RTX 40 or newer. On other cards Auto makes it on the processor, \
-             which is slow.",
-        ),
-        (Codec::Av1, Encoder::Cpu) => {
-            Some("AV1 files are small, but making them on the processor is slow.")
-        }
-        (Codec::Vp9, _) => Some("VP9 is made on the processor only, which is slower than H.264."),
-        (Codec::H265, _) => {
-            Some("H.265 files are smaller than H.264, but some older players can't open them.")
-        }
-        (Codec::H264, _) if o.subtitles == SubtitleMode::Track => Some(
-            "Players can turn a subtitle track on and off. Some web sites ignore it: drawn subtitles always show.",
-        ),
+             which is slow."
+        )),
+        (Codec::Av1, Encoder::Cpu) => Some(tr!(
+            "AV1 files are small, but making them on the processor is slow."
+        )),
+        (Codec::Vp9, _) => Some(tr!(
+            "VP9 is made on the processor only, which is slower than H.264."
+        )),
+        (Codec::H265, _) => Some(tr!(
+            "H.265 files are smaller than H.264, but some older players can't open them."
+        )),
+        (Codec::H264, _) if o.subtitles == SubtitleMode::Track => Some(tr!(
+            "Players can turn a subtitle track on and off. Some web sites ignore it: drawn subtitles always show."
+        )),
         (Codec::H264, _) => None,
     }
 }
@@ -402,26 +402,32 @@ fn fonts() -> Vec<&'static str> {
         .collect()
 }
 
-const TEXT_COLORS: [(&str, u32); 7] = [
-    ("White", 0xFFFFFF),
-    ("Yellow", 0xFFE14D),
-    ("Cyan", 0x66E0FF),
-    ("Green", 0x7CFC8A),
-    ("Orange", 0xFFA040),
-    ("Pink", 0xFF7EC8),
-    ("Black", 0x000000),
-];
-const EDGE_COLORS: [(&str, u32); 3] = [
-    ("Black", 0x000000),
-    ("Dark grey", 0x404040),
-    ("White", 0xFFFFFF),
-];
-const BOX_COLORS: [(&str, u32); 4] = [
-    ("Black", 0x000000),
-    ("Dark grey", 0x303030),
-    ("Dark blue", 0x0B3D91),
-    ("White", 0xFFFFFF),
-];
+fn text_colors() -> [(&'static str, u32); 7] {
+    [
+        (tr!("White"), 0xFFFFFF),
+        (tr!("Yellow"), 0xFFE14D),
+        (tr!("Cyan"), 0x66E0FF),
+        (tr!("Green"), 0x7CFC8A),
+        (tr!("Orange"), 0xFFA040),
+        (tr!("Pink"), 0xFF7EC8),
+        (tr!("Black"), 0x000000),
+    ]
+}
+fn edge_colors() -> [(&'static str, u32); 3] {
+    [
+        (tr!("Black"), 0x000000),
+        (tr!("Dark grey"), 0x404040),
+        (tr!("White"), 0xFFFFFF),
+    ]
+}
+fn box_colors() -> [(&'static str, u32); 4] {
+    [
+        (tr!("Black"), 0x000000),
+        (tr!("Dark grey"), 0x303030),
+        (tr!("Dark blue"), 0x0B3D91),
+        (tr!("White"), 0xFFFFFF),
+    ]
+}
 
 fn rgb(c: u32) -> iced::Color {
     iced::Color::from_rgb8((c >> 16) as u8, (c >> 8) as u8, c as u8)
@@ -471,46 +477,46 @@ fn style_section(state: &State, t: Tokens) -> Element<'_, Msg> {
         .map(|name| font_choice(name, s.font == name, t))
         .collect();
     let weight = vec![
-        choice("Bold", s.bold, true, Msg::Bold(!s.bold), t),
-        choice("Italic", s.italic, true, Msg::Italic(!s.italic), t),
+        choice(tr!("Bold"), s.bold, true, Msg::Bold(!s.bold), t),
+        choice(tr!("Italic"), s.italic, true, Msg::Italic(!s.italic), t),
     ];
-    let colors = TEXT_COLORS
+    let colors = text_colors()
         .iter()
         .map(|(name, c)| swatch(name, *c, s.color == *c, Msg::Color(*c), t))
         .collect();
     let mut lines = vec![
-        line("Font", fonts, t),
+        line(tr!("Font"), fonts, t),
         line(
-            "Size",
+            tr!("Size"),
             amount(
                 20.0..=120.0,
                 s.size as f32,
                 1.0,
-                format!("{} px", s.size),
+                tr!("{0} px", s.size),
                 Msg::Size,
                 t,
             ),
             t,
         ),
-        line("Style", weight, t),
-        line("Colour", colors, t),
+        line(tr!("Style"), weight, t),
+        line(tr!("Colour"), colors, t),
         line(
-            "Background",
+            tr!("Background"),
             vec![
-                choice("Outline", !s.box_on, true, Msg::Box(false), t),
-                choice("Box", s.box_on, true, Msg::Box(true), t),
+                choice(tr!("Outline"), !s.box_on, true, Msg::Box(false), t),
+                choice(tr!("Box"), s.box_on, true, Msg::Box(true), t),
             ],
             t,
         ),
     ];
     if s.box_on {
-        let box_colors = BOX_COLORS
+        let box_colors = box_colors()
             .iter()
             .map(|(name, c)| swatch(name, *c, s.box_color == *c, Msg::BoxColor(*c), t))
             .collect();
-        lines.push(line("Box colour", box_colors, t));
+        lines.push(line(tr!("Box colour"), box_colors, t));
         lines.push(line(
-            "Box cover",
+            tr!("Box cover"),
             amount(
                 0.0..=100.0,
                 f32::from(s.box_opacity),
@@ -522,7 +528,7 @@ fn style_section(state: &State, t: Tokens) -> Element<'_, Msg> {
             t,
         ));
     } else {
-        let mut edge: Vec<Element<'_, Msg>> = EDGE_COLORS
+        let mut edge: Vec<Element<'_, Msg>> = edge_colors()
             .iter()
             .map(|(name, c)| swatch(name, *c, s.outline_color == *c, Msg::OutlineColor(*c), t))
             .collect();
@@ -530,18 +536,18 @@ fn style_section(state: &State, t: Tokens) -> Element<'_, Msg> {
             0.0..=8.0,
             s.outline,
             0.5,
-            format!("{:.1} px", s.outline),
+            tr!("{0:.1} px", s.outline),
             Msg::Outline,
             t,
         ));
-        lines.push(line("Outline", edge, t));
+        lines.push(line(tr!("Outline"), edge, t));
         lines.push(line(
-            "Shadow",
+            tr!("Shadow"),
             amount(
                 0.0..=6.0,
                 s.shadow,
                 0.5,
-                format!("{:.1} px", s.shadow),
+                tr!("{0:.1} px", s.shadow),
                 Msg::Shadow,
                 t,
             ),
@@ -549,31 +555,31 @@ fn style_section(state: &State, t: Tokens) -> Element<'_, Msg> {
         ));
     }
     let places = [
-        ("Bottom", Place::Bottom),
-        ("Middle", Place::Middle),
-        ("Top", Place::Top),
+        (tr!("Bottom"), Place::Bottom),
+        (tr!("Middle"), Place::Middle),
+        (tr!("Top"), Place::Top),
     ]
     .iter()
     .map(|(l, p)| choice(l, s.place == *p, true, Msg::Place(*p), t))
     .collect();
     let aligns = [
-        ("Left", Align::Left),
-        ("Centre", Align::Center),
-        ("Right", Align::Right),
+        (tr!("Left"), Align::Left),
+        (tr!("Centre"), Align::Center),
+        (tr!("Right"), Align::Right),
     ]
     .iter()
     .map(|(l, a)| choice(l, s.align == *a, true, Msg::Align(*a), t))
     .collect();
-    lines.push(line("Position", places, t));
-    lines.push(line("Line up", aligns, t));
+    lines.push(line(tr!("Position"), places, t));
+    lines.push(line(tr!("Line up"), aligns, t));
     if s.place != Place::Middle {
         lines.push(line(
-            "From the edge",
+            tr!("From the edge"),
             amount(
                 0.0..=300.0,
                 s.margin as f32,
                 5.0,
-                format!("{} px", s.margin),
+                tr!("{0} px", s.margin),
                 Msg::Margin,
                 t,
             ),
@@ -588,10 +594,10 @@ fn style_section(state: &State, t: Tokens) -> Element<'_, Msg> {
             .as_ref()
             .is_some_and(|(_, _, made_with)| made_with != &state.options);
         let label = match (state.previewing, &state.preview, stale) {
-            (true, ..) => "Making the preview...",
-            (false, None, _) => "Show a preview",
-            (false, Some(_), true) => "Update the preview",
-            (false, Some(_), false) => "Preview is up to date",
+            (true, ..) => tr!("Making the preview..."),
+            (false, None, _) => tr!("Show a preview"),
+            (false, Some(_), true) => tr!("Update the preview"),
+            (false, Some(_), false) => tr!("Preview is up to date"),
         };
         // the button stands out while the frame shown is not what the export would make
         let hot = stale || state.preview.is_none();
@@ -606,7 +612,7 @@ fn style_section(state: &State, t: Tokens) -> Element<'_, Msg> {
                     }
                 })
                 .on_press_maybe((!state.previewing).then_some(Msg::Preview)),
-            button(text("Reset the style").size(12))
+            button(text(tr!("Reset the style")).size(12))
                 .padding([5, 10])
                 .style(theme::outline_btn(t))
                 .on_press(Msg::ResetStyle),
@@ -615,19 +621,14 @@ fn style_section(state: &State, t: Tokens) -> Element<'_, Msg> {
         .align_y(Alignment::Center);
         if let Some((_, at, _)) = &state.preview {
             actions = actions.push(
-                text(format!("A frame at {}", engine::transcript::clock(*at)))
+                text(tr!("A frame at {0}", engine::transcript::clock(*at)))
                     .size(12)
                     .color(t.faint),
             );
         }
         lines.push(actions.into());
         if let Some(e) = &state.preview_error {
-            lines.push(
-                text(format!("No preview: {e}"))
-                    .size(12)
-                    .color(t.bad)
-                    .into(),
-            );
+            lines.push(text(tr!("No preview: {e}")).size(12).color(t.bad).into());
         }
         if let Some((handle, ..)) = &state.preview {
             lines.push(
@@ -639,14 +640,14 @@ fn style_section(state: &State, t: Tokens) -> Element<'_, Msg> {
         }
     } else {
         lines.push(
-            button(text("Reset the style").size(12))
+            button(text(tr!("Reset the style")).size(12))
                 .padding([5, 10])
                 .style(theme::outline_btn(t))
                 .on_press(Msg::ResetStyle)
                 .into(),
         );
     }
-    section("Text style", lines, t)
+    section(tr!("Text style"), lines, t)
 }
 
 // ------------------------------------------------------------------------- view
@@ -700,7 +701,7 @@ fn section<'a>(title: &'a str, lines: Vec<Element<'a, Msg>>, t: Tokens) -> Eleme
 pub fn view(state: &State, t: Tokens) -> Element<'_, Msg> {
     let o = &state.options;
     let header = row![
-        text("Export").size(18).color(t.text),
+        text(tr!("Export")).size(18).color(t.text),
         space::horizontal(),
         button(icons::icon(icons::X, 16.0, t.text))
             .padding(8)
@@ -711,32 +712,34 @@ pub fn view(state: &State, t: Tokens) -> Element<'_, Msg> {
 
     let kinds = vec![
         choice(
-            "Video",
+            tr!("Video"),
             o.kind == Kind::Video,
             true,
             Msg::Kind(Kind::Video),
             t,
         ),
         choice(
-            "Subtitles only",
+            tr!("Subtitles only"),
             o.kind == Kind::Subtitles,
             true,
             Msg::Kind(Kind::Subtitles),
             t,
         ),
         choice(
-            "Sound only",
+            tr!("Sound only"),
             o.kind == Kind::Audio,
             true,
             Msg::Kind(Kind::Audio),
             t,
         ),
     ];
-    let mut body = Column::new().spacing(12).push(line("Export", kinds, t));
+    let mut body = Column::new()
+        .spacing(12)
+        .push(line(tr!("Export"), kinds, t));
 
     let language_line = |t: Tokens| -> Element<'_, Msg> {
         let mut items = vec![choice(
-            "Original",
+            tr!("Original"),
             o.lang.is_none(),
             true,
             Msg::Language(None),
@@ -751,7 +754,7 @@ pub fn view(state: &State, t: Tokens) -> Element<'_, Msg> {
                 t,
             ));
         }
-        line("Language", items, t)
+        line(tr!("Language"), items, t)
     };
 
     match o.kind {
@@ -775,21 +778,21 @@ pub fn view(state: &State, t: Tokens) -> Element<'_, Msg> {
             let gpu_ok = state.gpu && o.codec.gpu_encoder().is_some();
             let encoders = vec![
                 choice(
-                    "Auto",
+                    tr!("Auto"),
                     o.encoder == Encoder::Auto,
                     true,
                     Msg::Encoder(Encoder::Auto),
                     t,
                 ),
                 choice(
-                    "Graphics card",
+                    tr!("Graphics card"),
                     o.encoder == Encoder::Gpu,
                     gpu_ok,
                     Msg::Encoder(Encoder::Gpu),
                     t,
                 ),
                 choice(
-                    "Processor",
+                    tr!("Processor"),
                     o.encoder == Encoder::Cpu,
                     true,
                     Msg::Encoder(Encoder::Cpu),
@@ -797,15 +800,15 @@ pub fn view(state: &State, t: Tokens) -> Element<'_, Msg> {
                 ),
             ];
             let qualities = [
-                ("High", Quality::High),
-                ("Balanced", Quality::Balanced),
-                ("Small file", Quality::Small),
+                (tr!("High"), Quality::High),
+                (tr!("Balanced"), Quality::Balanced),
+                (tr!("Small file"), Quality::Small),
             ]
             .iter()
             .map(|(l, q)| choice(l, o.quality == *q, true, Msg::Quality(*q), t))
             .collect();
             let sizes = [
-                ("Original", Resolution::Original),
+                (tr!("Original"), Resolution::Original),
                 ("1080p", Resolution::P1080),
                 ("720p", Resolution::P720),
                 ("480p", Resolution::P480),
@@ -814,58 +817,62 @@ pub fn view(state: &State, t: Tokens) -> Element<'_, Msg> {
             .map(|(l, r)| choice(l, o.resolution == *r, true, Msg::Resolution(*r), t))
             .collect();
             body = body.push(section(
-                "Video",
+                tr!("Video"),
                 vec![
-                    line("Format", containers, t),
-                    line("Codec", codecs, t),
-                    line("Made on", encoders, t),
-                    line("Quality", qualities, t),
-                    line("Picture size", sizes, t),
+                    line(tr!("Format"), containers, t),
+                    line(tr!("Codec"), codecs, t),
+                    line(tr!("Made on"), encoders, t),
+                    line(tr!("Quality"), qualities, t),
+                    line(tr!("Picture size"), sizes, t),
                 ],
                 t,
             ));
 
             let modes = [
-                ("On the picture", SubtitleMode::Burn),
-                ("As a track", SubtitleMode::Track),
-                ("None", SubtitleMode::Off),
+                (tr!("On the picture"), SubtitleMode::Burn),
+                (tr!("As a track"), SubtitleMode::Track),
+                (tr!("None"), SubtitleMode::Off),
             ]
             .iter()
             .map(|(l, m)| choice(l, o.subtitles == *m, true, Msg::Subtitles(*m), t))
             .collect();
-            let mut lines = vec![line("Subtitles", modes, t)];
+            let mut lines = vec![line(tr!("Subtitles"), modes, t)];
             if o.subtitles != SubtitleMode::Off {
                 lines.push(language_line(t));
             }
-            body = body.push(section("Subtitles", lines, t));
+            body = body.push(section(tr!("Subtitles"), lines, t));
         }
         Kind::Subtitles => {
             let formats = [
                 ("SRT", SubtitleFormat::Srt),
-                ("WebVTT", SubtitleFormat::Vtt),
-                ("Text", SubtitleFormat::Txt),
-                ("ASS (styled)", SubtitleFormat::Ass),
+                (tr!("WebVTT"), SubtitleFormat::Vtt),
+                (tr!("Text"), SubtitleFormat::Txt),
+                (tr!("ASS (styled)"), SubtitleFormat::Ass),
             ]
             .iter()
             .map(|(l, f)| choice(l, o.subtitle_format == *f, true, Msg::SubtitleFormat(*f), t))
             .collect();
             body = body.push(section(
-                "Subtitles",
-                vec![line("File type", formats, t), language_line(t)],
+                tr!("Subtitles"),
+                vec![line(tr!("File type"), formats, t), language_line(t)],
                 t,
             ));
         }
         Kind::Audio => {
             let formats = [
                 ("MP3", AudioFormat::Mp3),
-                ("M4A (AAC)", AudioFormat::M4a),
+                (tr!("M4A (AAC)"), AudioFormat::M4a),
                 ("WAV", AudioFormat::Wav),
                 ("FLAC", AudioFormat::Flac),
             ]
             .iter()
             .map(|(l, f)| choice(l, o.audio_format == *f, true, Msg::AudioFormat(*f), t))
             .collect();
-            body = body.push(section("Sound", vec![line("File type", formats, t)], t));
+            body = body.push(section(
+                tr!("Sound"),
+                vec![line(tr!("File type"), formats, t)],
+                t,
+            ));
         }
     }
 
@@ -877,14 +884,14 @@ pub fn view(state: &State, t: Tokens) -> Element<'_, Msg> {
         let removed = engine::transcript::clock(cuts::removed(&state.cuts));
         let cut_line = vec![
             choice(
-                "Leave them out",
+                tr!("Leave them out"),
                 o.apply_cuts,
                 true,
                 Msg::ApplyCuts(true),
                 t,
             ),
             choice(
-                "Keep everything",
+                tr!("Keep everything"),
                 !o.apply_cuts,
                 true,
                 Msg::ApplyCuts(false),
@@ -892,21 +899,17 @@ pub fn view(state: &State, t: Tokens) -> Element<'_, Msg> {
             ),
         ];
         body = body.push(section(
-            "Cuts",
+            tr!("Cuts"),
             vec![
-                text(format!(
-                    "{} cut {} in the player, {removed} in all.",
+                text(trn!(
                     state.cuts.len(),
-                    if state.cuts.len() == 1 {
-                        "part"
-                    } else {
-                        "parts"
-                    }
+                    "{n} cut part in the player, {removed} in all.",
+                    "{n} cut parts in the player, {removed} in all."
                 ))
                 .size(12)
                 .color(t.muted)
                 .into(),
-                line("Cut parts", cut_line, t),
+                line(tr!("Cut parts"), cut_line, t),
             ],
             t,
         ));
@@ -921,11 +924,11 @@ pub fn view(state: &State, t: Tokens) -> Element<'_, Msg> {
     }
     let footer = row![
         footer_text.width(Length::Fill),
-        button(text("Cancel").size(13))
+        button(text(tr!("Cancel")).size(13))
             .padding([8, 14])
             .style(theme::outline_btn(t))
             .on_press(Msg::Close),
-        button(text("Export...").size(13))
+        button(text(tr!("Export...")).size(13))
             .padding([8, 16])
             .style(theme::primary(t))
             .on_press(Msg::Export),

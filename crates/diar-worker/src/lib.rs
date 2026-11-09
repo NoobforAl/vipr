@@ -484,8 +484,9 @@ pub fn merge_frames(frames: &[(f64, f64, usize)], max_gap: f64, min_len: f64) ->
     merged
 }
 
-/// Renumber speakers by first appearance so "Speaker 1" is whoever talks first.
-pub fn renumber_by_first_appearance(turns: &mut [DiarTurn]) {
+/// Renumber speakers by first appearance so "Speaker 1" is whoever talks first. Returns the old label of each new
+/// speaker: `order[i]` became speaker `i`.
+pub fn renumber_by_first_appearance(turns: &mut [DiarTurn]) -> Vec<usize> {
     let mut order: Vec<usize> = Vec::new();
     for t in turns.iter() {
         if !order.contains(&t.speaker) {
@@ -495,6 +496,50 @@ pub fn renumber_by_first_appearance(turns: &mut [DiarTurn]) {
     for t in turns.iter_mut() {
         t.speaker = order.iter().position(|&s| s == t.speaker).unwrap_or(0);
     }
+    order
+}
+
+/// One speaker's voice print: the speech-weighted mean of its embeddings, unit length, and how much speech it is
+/// made from.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SpeakerPrint {
+    pub print: Vec<f32>,
+    pub seconds: f32,
+}
+
+/// The voice print of every final speaker, in speaker order. `order` is what [`renumber_by_first_appearance`]
+/// returned; `labels[i]` is the cluster of embedding `i`. A speaker with no embedding of its own gets an empty print.
+pub fn speaker_prints(
+    embs: &[Vec<f32>],
+    weights: &[f32],
+    labels: &[usize],
+    order: &[usize],
+) -> Vec<SpeakerPrint> {
+    let dim = embs.first().map_or(0, |e| e.len());
+    order
+        .iter()
+        .map(|&cluster| {
+            let mut sum = vec![0f32; dim];
+            let mut seconds = 0f32;
+            for ((e, &w), &l) in embs.iter().zip(weights).zip(labels) {
+                if l == cluster {
+                    for (s, x) in sum.iter_mut().zip(e) {
+                        *s += w * x;
+                    }
+                    seconds += w;
+                }
+            }
+            if seconds == 0.0 {
+                sum.clear();
+            } else {
+                normalize(&mut sum);
+            }
+            SpeakerPrint {
+                print: sum,
+                seconds,
+            }
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -710,10 +755,30 @@ mod tests {
                 speaker: 5,
             },
         ];
-        renumber_by_first_appearance(&mut t);
+        let order = renumber_by_first_appearance(&mut t);
         assert_eq!(
             t.iter().map(|x| x.speaker).collect::<Vec<_>>(),
             vec![0, 1, 0]
         );
+        assert_eq!(order, vec![5, 2]);
+    }
+
+    #[test]
+    fn prints_follow_the_new_speaker_order_and_weigh_by_speech() {
+        // cluster 7 speaks first, so it becomes speaker 0; cluster 3 becomes speaker 1
+        let embs = vec![unit(1.0, 0.0), unit(0.0, 1.0), unit(1.0, 1.0)];
+        let weights = [2.0, 5.0, 2.0];
+        let labels = [7, 3, 7];
+        let prints = speaker_prints(&embs, &weights, &labels, &[7, 3, 9]);
+        assert_eq!(prints.len(), 3);
+        assert_eq!(prints[0].seconds, 4.0);
+        assert_eq!(prints[1].print, unit(0.0, 1.0));
+        let len: f32 = prints[0].print.iter().map(|x| x * x).sum::<f32>().sqrt();
+        assert!((len - 1.0).abs() < 1e-5, "a print is unit length");
+        assert!(
+            prints[0].print[0] > prints[0].print[1],
+            "leans to the first voice"
+        );
+        assert!(prints[2].print.is_empty() && prints[2].seconds == 0.0);
     }
 }
