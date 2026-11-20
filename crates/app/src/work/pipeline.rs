@@ -291,7 +291,7 @@ pub(crate) fn run_worker_with_env(
         return Err(e);
     }
     if !status.success() {
-        return Err(crate::worker_exit::explain(&name, status, log));
+        return Err(crate::worker_exit::explain(&name, exe, status, log));
     }
     done.ok_or_else(|| tr!("{name} finished without a result"))
 }
@@ -1094,11 +1094,7 @@ fn run_ffmpeg(
             tr!("this recording has no picture or no sound for this kind of export.").into(),
         );
     }
-    Err(tr!(
-        "ffmpeg could not make the file (exit code {0:?}); details: {1}",
-        status.code(),
-        log.display()
-    ))
+    Err(crate::worker_exit::explain_ffmpeg(ffmpeg, status, log))
 }
 
 /// ViPr's own subtitles as a worker or compare takes them. Ids are the position in `build_cues`, plus one.

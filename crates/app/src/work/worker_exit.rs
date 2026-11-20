@@ -9,6 +9,7 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 use std::process::ExitStatus;
 
+use super::dlls;
 use crate::i18n::tr;
 
 /// Why a worker ended without a result.
@@ -161,25 +162,215 @@ fn advice(cause: Cause) -> &'static str {
     }
 }
 
-/// The message for a worker (`name` is its file name without `.exe`) that ended with `status` and no result.
-pub(crate) fn explain(name: &str, status: ExitStatus, log: &Path) -> String {
-    let (code, signal) = (status.code(), signal_of(&status));
-    message(name, code, signal, &read_tail(log), log)
+/// Where a missing DLL comes from, which decides what to do about it.
+fn fix_for(files: &[String]) -> &'static str {
+    let any = |starts: &[&str]| {
+        files.iter().any(|f| {
+            let f = f.to_lowercase();
+            starts.iter().any(|s| f.starts_with(s))
+        })
+    };
+    if any(&[
+        "cublas",
+        "cudart",
+        "cudnn",
+        "cufft",
+        "curand",
+        "cusparse",
+        "cusolver",
+        "nvrtc",
+        "nvjitlink",
+    ]) {
+        tr!(
+            "The CUDA files come with NVIDIA's CUDA Toolkit 13: install it from developer.nvidia.com/cuda-downloads, \
+             or use the Vulkan or the CPU version of ViPr, which do not need it."
+        )
+    } else if any(&["msvcp", "vcruntime", "concrt", "vcomp", "ucrtbase"]) {
+        tr!(
+            "The Microsoft Visual C++ Redistributable has it: install the latest one from \
+             aka.ms/vs/17/release/vc_redist.x64.exe, or reinstall ViPr."
+        )
+    } else {
+        tr!("Reinstall ViPr to put the missing file back, and update your graphics driver.")
+    }
 }
 
-fn message(
-    name: &str,
+/// "It could not start because Windows could not find cublas64_13.dll. The CUDA files come with ..."
+fn missing_advice(files: &[String]) -> String {
+    let list = files.join(", ");
+    let found = tr!("It could not start because Windows could not find {list}.");
+    let fix = fix_for(files);
+    tr!("{found} {fix}")
+}
+
+/// What ended a program and what it left behind.
+struct Ended<'a> {
     code: Option<i32>,
     signal: Option<i32>,
-    log_text: &str,
-    log: &Path,
-) -> String {
-    let what = headline(name);
-    let cause = refine(classify(code, signal), log_text);
-    let advice = advice(cause);
-    let technical = detail(code, signal);
-    let log = log.display().to_string();
-    tr!("{what} {advice} (Technical details: {technical}; log file: {log})")
+    /// The end of its log.
+    log_text: &'a str,
+    /// DLLs it needs that Windows cannot find (only asked for when it ended that way).
+    missing: &'a [String],
+    log: &'a Path,
+}
+
+impl Ended<'_> {
+    fn cause(&self) -> Cause {
+        refine(classify(self.code, self.signal), self.log_text)
+    }
+
+    /// `what` (which program, what it was doing) and `advice` (what to do) with the details a report needs.
+    fn text(&self, what: &str, advice: &str) -> String {
+        let technical = detail(self.code, self.signal);
+        let log = self.log.display().to_string();
+        tr!("{what} {advice} (Technical details: {technical}; log file: {log})")
+    }
+}
+
+/// The message for a worker (`name` is its file name without `.exe`) that ended with `status` and no result.
+pub(crate) fn explain(name: &str, exe: &Path, status: ExitStatus, log: &Path) -> String {
+    let (code, signal) = (status.code(), signal_of(&status));
+    let missing = if classify(code, signal) == Cause::MissingFile {
+        dlls::missing(exe)
+    } else {
+        Vec::new()
+    };
+    let ended = Ended {
+        code,
+        signal,
+        log_text: &read_tail(log),
+        missing: &missing,
+        log,
+    };
+    worker_message(name, &ended)
+}
+
+fn worker_message(name: &str, ended: &Ended) -> String {
+    let cause = ended.cause();
+    let advice = if cause == Cause::MissingFile && !ended.missing.is_empty() {
+        missing_advice(ended.missing)
+    } else {
+        advice(cause).to_string()
+    };
+    ended.text(&headline(name), &advice)
+}
+
+/// What ffmpeg's log says went wrong, for the errors a person can do something about.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Reason {
+    DiskFull,
+    Denied,
+    GpuEncoder,
+    MissingInput,
+    Damaged,
+}
+
+pub(crate) fn ffmpeg_reason(log: &str) -> Option<Reason> {
+    let log = log.to_lowercase();
+    let has = |words: &[&str]| words.iter().any(|w| log.contains(w));
+    if has(&["no space left on device"]) {
+        Some(Reason::DiskFull)
+    } else if has(&["permission denied", "access is denied"]) {
+        Some(Reason::Denied)
+    } else if has(&[
+        "nvenc",
+        "nvcuda",
+        "cuda_error",
+        "openencodesession",
+        "no capable devices",
+        "_amf",
+        "_qsv",
+        "libmfx",
+    ]) {
+        Some(Reason::GpuEncoder)
+    } else if has(&["no such file or directory"]) {
+        Some(Reason::MissingInput)
+    } else if has(&[
+        "invalid data found when processing input",
+        "moov atom not found",
+    ]) {
+        Some(Reason::Damaged)
+    } else {
+        None
+    }
+}
+
+/// The last thing ffmpeg printed, cleaned for showing and cut to a sensible length.
+fn last_line(log: &str) -> Option<String> {
+    let line = log.lines().rev().map(str::trim).find(|l| !l.is_empty())?;
+    let line = engine::lang::clean_separators(line);
+    Some(match line.char_indices().nth(200) {
+        Some((cut, _)) => format!("{}...", &line[..cut]),
+        None => line,
+    })
+}
+
+/// What to do about an ffmpeg that ended, when it ended the way ffmpeg ordinarily does (exit code 1 and a message).
+fn ffmpeg_advice(ended: &Ended) -> String {
+    match ended.cause() {
+        Cause::Crash | Cause::Unsupported => tr!(
+            "It crashed while working. If you chose the graphics card, update your graphics driver or choose Processor \
+             in the export dialog, then try again."
+        )
+        .to_string(),
+        Cause::OutOfMemory => tr!(
+            "The computer ran out of memory. Close other programs, or choose a smaller picture size in the export dialog, \
+             then try again."
+        )
+        .to_string(),
+        Cause::Closed => advice(Cause::Closed).to_string(),
+        Cause::MissingFile if !ended.missing.is_empty() => missing_advice(ended.missing),
+        Cause::MissingFile => advice(Cause::MissingFile).to_string(),
+        Cause::Unknown => match ffmpeg_reason(ended.log_text) {
+            Some(Reason::DiskFull) => tr!(
+                "There is no space left on the disk. Free some space or choose another folder, then try again."
+            )
+            .to_string(),
+            Some(Reason::Denied) => tr!(
+                "ViPr is not allowed to write the file there, or another program has it open. Close that program or choose \
+                 another folder, then try again."
+            )
+            .to_string(),
+            Some(Reason::GpuEncoder) => tr!(
+                "The graphics card could not make this video. Choose Processor in the export dialog and try again."
+            )
+            .to_string(),
+            Some(Reason::MissingInput) => tr!(
+                "ffmpeg could not find a file it needs: the recording may have been moved or renamed, or the folder you \
+                 chose no longer exists."
+            )
+            .to_string(),
+            Some(Reason::Damaged) => tr!(
+                "The recording looks damaged, or it is in a format ffmpeg cannot read."
+            )
+            .to_string(),
+            None => match last_line(ended.log_text) {
+                Some(reason) => tr!("ffmpeg said: {reason}"),
+                None => advice(Cause::Unknown).to_string(),
+            },
+        },
+    }
+}
+
+/// The message for an ffmpeg that ended with `status` without making the file.
+pub(crate) fn explain_ffmpeg(ffmpeg: &Path, status: ExitStatus, log: &Path) -> String {
+    let (code, signal) = (status.code(), signal_of(&status));
+    let missing = if classify(code, signal) == Cause::MissingFile {
+        dlls::missing(ffmpeg)
+    } else {
+        Vec::new()
+    };
+    let ended = Ended {
+        code,
+        signal,
+        log_text: &read_tail(log),
+        missing: &missing,
+        log,
+    };
+    ended.text(
+        tr!("ffmpeg could not make the file."),
+        &ffmpeg_advice(&ended),
+    )
 }
 
 #[cfg(test)]
@@ -226,15 +417,23 @@ mod tests {
         assert_eq!(detail(None, Some(11)), "signal 11");
     }
 
+    fn ended<'a>(code: Option<i32>, log_text: &'a str, missing: &'a [String]) -> Ended<'a> {
+        Ended {
+            code,
+            signal: None,
+            log_text,
+            missing,
+            log: Path::new("out/x.log"),
+        }
+    }
+
     #[test]
     fn the_message_names_the_step_says_what_to_do_and_keeps_the_details() {
-        let text = message(
-            "asr-worker",
-            Some(-1073741819),
-            None,
-            "",
-            Path::new("out/asr-worker.log"),
-        );
+        let e = Ended {
+            log: Path::new("out/asr-worker.log"),
+            ..ended(Some(-1073741819), "", &[])
+        };
+        let text = worker_message("asr-worker", &e);
         assert!(text.starts_with("Speech recognition stopped unexpectedly."));
         assert!(text.contains("graphics driver"));
         assert!(text.contains("0xC0000005"));
@@ -244,8 +443,82 @@ mod tests {
 
     #[test]
     fn another_program_is_named_by_its_file() {
-        let text = message("other-tool", Some(1), None, "", Path::new("x.log"));
+        let text = worker_message("other-tool", &ended(Some(1), "", &[]));
         assert!(text.starts_with("other-tool stopped unexpectedly."));
+    }
+
+    #[test]
+    fn a_missing_cuda_library_is_named_with_what_to_do() {
+        let files = ["cublas64_13.dll".to_string()];
+        let text = worker_message("asr-worker", &ended(Some(-1073741515), "", &files));
+        assert!(text.contains("could not find cublas64_13.dll"));
+        assert!(text.contains("CUDA Toolkit 13"));
+        assert!(!text.contains("Redistributable"));
+        assert!(text.contains("0xC0000135"));
+    }
+
+    #[test]
+    fn a_missing_c_runtime_points_to_the_redistributable_and_other_files_to_a_reinstall() {
+        let vc = ["MSVCP140.dll".to_string()];
+        assert!(
+            worker_message("asr-worker", &ended(Some(-1073741515), "", &vc)).contains("vc_redist")
+        );
+        let other = ["thing.dll".to_string()];
+        let text = worker_message("asr-worker", &ended(Some(-1073741515), "", &other));
+        assert!(text.contains("Reinstall ViPr"));
+    }
+
+    #[test]
+    fn a_missing_file_without_names_keeps_the_general_advice() {
+        let text = worker_message("asr-worker", &ended(Some(-1073741515), "", &[]));
+        assert!(text.contains("Redistributable"));
+    }
+
+    #[test]
+    fn ffmpeg_errors_become_reasons_a_person_can_act_on() {
+        let reason = |log: &str| ffmpeg_reason(log);
+        assert_eq!(
+            reason("av_write_frame: No space left on device"),
+            Some(Reason::DiskFull)
+        );
+        assert_eq!(reason("out.mp4: Permission denied"), Some(Reason::Denied));
+        assert_eq!(
+            reason("[h264_nvenc @ 0x1] OpenEncodeSessionEx failed: out of memory (10)"),
+            Some(Reason::GpuEncoder)
+        );
+        assert_eq!(
+            reason("in.mp4: No such file or directory"),
+            Some(Reason::MissingInput)
+        );
+        assert_eq!(
+            reason("in.mp4: Invalid data found when processing input"),
+            Some(Reason::Damaged)
+        );
+        assert_eq!(reason("something unusual"), None);
+        assert_eq!(reason(""), None);
+    }
+
+    #[test]
+    fn the_ffmpeg_message_gives_the_reason_or_the_last_line_or_admits_it_does_not_know() {
+        let msg = |code, log: &str| {
+            let e = ended(Some(code), log, &[]);
+            e.text("ffmpeg could not make the file.", &ffmpeg_advice(&e))
+        };
+        let full = msg(1, "[out] Error writing trailer: No space left on device\n");
+        assert!(full.contains("no space left on the disk"));
+        assert!(full.contains("exit code 1"));
+        let other = msg(1, "\nUnrecognized option 'foo'.\n\n");
+        assert!(other.contains("ffmpeg said: Unrecognized option 'foo'."));
+        assert!(msg(1, "").contains("did not say why"));
+        assert!(msg(-1073741819, "").contains("choose Processor"));
+        assert!(msg(-1073741819, "").contains("0xC0000005"));
+    }
+
+    #[test]
+    fn the_last_line_is_short_and_clean() {
+        assert_eq!(last_line("a\n\n  b  \n\n").as_deref(), Some("b"));
+        assert_eq!(last_line("\n\n"), None);
+        assert!(last_line(&"x".repeat(500)).unwrap().len() < 210);
     }
 
     #[test]
@@ -266,7 +539,12 @@ mod tests {
     fn a_real_windows_status_is_explained() {
         use std::os::windows::process::ExitStatusExt;
         let status = ExitStatus::from_raw(0xC000_0005);
-        let text = explain("asr-worker", status, Path::new("missing.log"));
+        let text = explain(
+            "asr-worker",
+            Path::new("asr-worker.exe"),
+            status,
+            Path::new("missing.log"),
+        );
         println!("{text}");
         assert!(text.starts_with("Speech recognition stopped unexpectedly."));
         assert!(text.contains("exit code 0xC0000005"));

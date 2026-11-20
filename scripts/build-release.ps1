@@ -55,6 +55,28 @@ if ($FfmpegPath) {
     if (-not (Test-Path $FfmpegPath)) { throw "ffmpeg not found: $FfmpegPath" }
     Copy-Item $FfmpegPath (Join-Path $dest (Split-Path $FfmpegPath -Leaf)); '  + ffmpeg (extra formats)'
 }
+if ($Backend -eq 'cuda') {
+    # The CUDA workers load NVIDIA's cuBLAS when they start. A computer without the CUDA Toolkit does not have it,
+    # and the workers then end at once with 0xC0000135, so the libraries ship next to them (NVIDIA lets you
+    # redistribute them). CUDA 13 keeps them in bin\x64, older toolkits in bin.
+    $copied = @()
+    $bins = @()
+    if ($env:CUDA_PATH) { $bins = @((Join-Path $env:CUDA_PATH 'bin\x64'), (Join-Path $env:CUDA_PATH 'bin')) }
+    foreach ($bin in $bins | Where-Object { Test-Path $_ }) {
+        foreach ($pattern in 'cublas64_*.dll', 'cublasLt64_*.dll', 'cudart64_*.dll') {
+            foreach ($dll in Get-ChildItem $bin -Filter $pattern) {
+                if ($copied -notcontains $dll.Name) {
+                    Copy-Item $dll.FullName $dest
+                    $copied += $dll.Name
+                    "  + $($dll.Name)"
+                }
+            }
+        }
+    }
+    if ($copied.Count -eq 0) {
+        Write-Warning 'CUDA libraries (cublas64_*.dll) not found. Set CUDA_PATH to the CUDA 13 toolkit and run again, or the workers will not start on a computer without the toolkit.'
+    }
+}
 Copy-Item (Join-Path $root 'models.json') $dest
 Copy-Item (Join-Path $root 'prompts') (Join-Path $dest 'prompts') -Recurse
 if (Test-Path (Join-Path $root 'glossary.txt')) { Copy-Item (Join-Path $root 'glossary.txt') $dest }

@@ -1,5 +1,6 @@
 //! Work that is not drawing: the job queue, the pipeline of worker processes, export commands, background saves and the API key.
 
+pub mod dlls;
 pub mod export;
 pub mod jobs;
 pub mod pipeline;
