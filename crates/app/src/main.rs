@@ -1163,10 +1163,14 @@ impl App {
         let finding_chapters = jobs::pending(&self.queue, &out::JobKind::Chapters { job: id });
         let name = self.job(id).map(Job::name).unwrap_or_default();
         let mut top = row![
-            button(icons::icon(icons::BACK, 18.0, t.text))
-                .padding([6, 10])
-                .style(theme::action(t, false))
-                .on_press(Message::Go(Page::Transcript(id))),
+            icons::tip(
+                button(icons::icon(icons::BACK, 18.0, t.text))
+                    .padding([6, 10])
+                    .style(theme::action(t, false))
+                    .on_press(Message::Go(Page::Transcript(id))),
+                tr!("Back to the transcript"),
+                t,
+            ),
             text(name).size(13).color(t.text).width(Length::Fill),
         ]
         .spacing(10)
@@ -2531,18 +2535,22 @@ impl App {
         }
         r = r.push(drag);
         if narrow {
-            r = r.push(
+            r = r.push(icons::tip(
                 button(icons::icon(icons::FOLDER, 17.0, t.text))
                     .padding([7, 9])
                     .style(theme::ghost(t))
                     .on_press(Message::Go(Page::Projects)),
-            );
-            r = r.push(
+                tr!("Projects"),
+                t,
+            ));
+            r = r.push(icons::tip(
                 button(icons::icon(icons::SLIDERS, 17.0, t.text))
                     .padding([7, 9])
                     .style(theme::ghost(t))
                     .on_press(Message::OpenSettings),
-            );
+                tr!("Settings"),
+                t,
+            ));
             r = r.push(space::horizontal().width(Length::Fixed(6.0)));
         }
         if !MAC {
@@ -2884,10 +2892,14 @@ impl App {
                         }
                     ),
                     list,
-                    button(icons::icon(icons::X, 16.0, t.text))
-                        .padding(7)
-                        .style(theme::ghost(t))
-                        .on_press(Message::DismissNotice),
+                    icons::tip(
+                        button(icons::icon(icons::X, 16.0, t.text))
+                            .padding(7)
+                            .style(theme::ghost(t))
+                            .on_press(Message::DismissNotice),
+                        tr!("Close"),
+                        t,
+                    ),
                 ]
                 .spacing(12)
                 .align_y(Alignment::Start),
@@ -3001,12 +3013,14 @@ impl App {
             head = head.push(arrows);
         }
         if self.running != Some(id) {
-            head = head.push(
+            head = head.push(icons::tip(
                 button(icons::icon(icons::X, 16.0, t.text))
                     .padding(8)
                     .style(theme::ghost(t))
                     .on_press(Message::Remove(id)),
-            );
+                tr!("Remove from the list"),
+                t,
+            ));
         }
 
         let mut body = column![head].spacing(12);
@@ -3482,10 +3496,14 @@ impl App {
         let copied_all = matches!(self.copied, Some((CopyTarget::All, _)));
 
         let header = row![
-            button(icons::icon(icons::ARROW_LEFT, 18.0, t.text))
-                .padding(9)
-                .style(theme::outline_btn(t))
-                .on_press(Message::Back),
+            icons::tip(
+                button(icons::icon(icons::ARROW_LEFT, 18.0, t.text))
+                    .padding(9)
+                    .style(theme::outline_btn(t))
+                    .on_press(Message::Back),
+                tr!("Back"),
+                t,
+            ),
             column![
                 text(name).size(17).font(semibold()).color(t.text),
                 text(format!(
@@ -3968,10 +3986,14 @@ impl App {
                         .font(semibold())
                         .color(t.text),
                     space::horizontal(),
-                    button(icons::icon(icons::X, 16.0, t.text))
-                        .padding(8)
-                        .style(theme::ghost(t))
-                        .on_press(Message::CloseSettings),
+                    icons::tip(
+                        button(icons::icon(icons::X, 16.0, t.text))
+                            .padding(8)
+                            .style(theme::ghost(t))
+                            .on_press(Message::CloseSettings),
+                        tr!("Close"),
+                        t,
+                    ),
                 ]
                 .align_y(Alignment::Center)
                 .padding([0, 22]),

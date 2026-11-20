@@ -628,10 +628,14 @@ pub fn view(state: &State, t: Tokens) -> Element<'_, Msg> {
     let header = row![
         text(tr!("Import subtitles")).size(18).color(t.text),
         space::horizontal(),
-        button(icons::icon(icons::X, 16.0, t.text))
-            .padding(8)
-            .style(theme::ghost(t))
-            .on_press_maybe((!state.saving).then_some(Msg::Close)),
+        icons::tip(
+            button(icons::icon(icons::X, 16.0, t.text))
+                .padding(8)
+                .style(theme::ghost(t))
+                .on_press_maybe((!state.saving).then_some(Msg::Close)),
+            tr!("Close"),
+            t,
+        ),
     ]
     .align_y(Alignment::Center);
 
@@ -863,11 +867,11 @@ fn footer(state: &State, t: Tokens) -> Element<'_, Msg> {
         Action::CompareTranscript | Action::CompareTranslation => tr!("Add to queue: compare"),
     };
     let cancel = button(text(tr!("Cancel")).size(13))
-        .padding([8, 12])
+        .padding([8, 14])
         .style(theme::outline_btn(t))
         .on_press_maybe((!state.saving).then_some(Msg::Close));
     let go = button(text(label).size(13))
-        .padding([8, 12])
+        .padding([8, 14])
         .style(theme::primary(t))
         .on_press_maybe((can_start(state) && !state.saving).then_some(Msg::Start));
     row![space::horizontal(), cancel, go]

@@ -654,7 +654,7 @@ pub fn warning_view(state: &State, t: Tokens) -> Element<'_, Msg> {
                 space::horizontal(),
                 button(text(tr!("Cancel")).size(13))
                     .padding([8, 14])
-                    .style(theme::ghost(t))
+                    .style(theme::outline_btn(t))
                     .on_press(Msg::Decline),
                 button(text(tr!("Continue")).size(13))
                     .padding([8, 14])

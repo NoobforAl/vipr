@@ -891,10 +891,14 @@ fn cut_list<'a>(state: &'a State, t: Tokens) -> Option<Element<'a, Msg>> {
                     .padding([2, 6])
                     .style(theme::ghost(t))
                     .on_press(Msg::SeekTo(go)),
-                button(icons::icon(icons::X, 10.0, t.muted))
-                    .padding([3, 4])
-                    .style(theme::ghost(t))
-                    .on_press(remove),
+                icons::tip(
+                    button(icons::icon(icons::X, 10.0, t.muted))
+                        .padding([3, 4])
+                        .style(theme::ghost(t))
+                        .on_press(remove),
+                    tr!("Remove this cut"),
+                    t,
+                ),
             ]
             .align_y(Alignment::Center),
         )
@@ -1064,12 +1068,15 @@ fn chapter_strip<'a>(state: &'a State, t: Tokens) -> Option<Element<'a, Msg>> {
     Some(strip.into())
 }
 
-fn tool<'a>(icon: &'static str, size: f32, msg: Msg, t: Tokens) -> Element<'a, Msg> {
-    button(icons::icon(icon, size, t.text))
-        .padding([5, 7])
-        .style(theme::flat(t, false))
-        .on_press(msg)
-        .into()
+fn tool<'a>(icon: &'static str, size: f32, tip: &'a str, msg: Msg, t: Tokens) -> Element<'a, Msg> {
+    icons::tip(
+        button(icons::icon(icon, size, t.text))
+            .padding([5, 7])
+            .style(theme::flat(t, false))
+            .on_press(msg),
+        tip,
+        t,
+    )
 }
 
 /// The speaker, then a box showing the level that is also the slider.
@@ -1093,7 +1100,17 @@ fn volume_box<'a>(state: &'a State, t: Tokens) -> Element<'a, Msg> {
     .width(VOLUME_WIDTH)
     .height(VOLUME_HEIGHT);
     row![
-        tool(speaker, 20.0, Msg::ToggleMute, t),
+        tool(
+            speaker,
+            20.0,
+            if state.volume > 0.0 {
+                tr!("Mute")
+            } else {
+                tr!("Unmute")
+            },
+            Msg::ToggleMute,
+            t
+        ),
         stack![level, percent]
     ]
     .spacing(4)
@@ -1109,11 +1126,11 @@ fn controls<'a>(
 ) -> Element<'a, Msg> {
     let playing = !state.paused && !state.finished;
     let (play_icon, status) = if state.finished {
-        (icons::PLAY_SOLID, "Finished")
+        (icons::PLAY_SOLID, tr!("Finished"))
     } else if playing {
-        (icons::PAUSE, "Playing")
+        (icons::PAUSE, tr!("Playing"))
     } else {
-        (icons::PLAY_SOLID, "Paused")
+        (icons::PLAY_SOLID, tr!("Paused"))
     };
     let time = if state.duration > 0.0 {
         format!(
@@ -1126,19 +1143,49 @@ fn controls<'a>(
     };
 
     let transport = row![
-        tool(play_icon, 24.0, Msg::TogglePause, t),
-        tool(icons::STOP, 18.0, Msg::Stop, t),
+        tool(
+            play_icon,
+            24.0,
+            if playing { tr!("Pause") } else { tr!("Play") },
+            Msg::TogglePause,
+            t
+        ),
+        tool(icons::STOP, 18.0, tr!("Stop"), Msg::Stop, t),
         space().width(8),
-        tool(icons::SKIP_BACK, 18.0, Msg::PrevLine, t),
-        tool(icons::REWIND, 18.0, Msg::Nudge(-NUDGE_SECS), t),
-        tool(icons::FAST_FORWARD, 18.0, Msg::Nudge(NUDGE_SECS), t),
-        tool(icons::SKIP_FORWARD, 18.0, Msg::NextLine, t),
+        tool(
+            icons::SKIP_BACK,
+            18.0,
+            tr!("Previous line"),
+            Msg::PrevLine,
+            t
+        ),
+        tool(
+            icons::REWIND,
+            18.0,
+            tr!("Back 5 seconds"),
+            Msg::Nudge(-NUDGE_SECS),
+            t
+        ),
+        tool(
+            icons::FAST_FORWARD,
+            18.0,
+            tr!("Forward 5 seconds"),
+            Msg::Nudge(NUDGE_SECS),
+            t
+        ),
+        tool(
+            icons::SKIP_FORWARD,
+            18.0,
+            tr!("Next line"),
+            Msg::NextLine,
+            t
+        ),
         space().width(12),
-        button(label("Cut start (I)").size(13))
+        button(label(tr!("Cut start (I)")).size(13))
             .padding([5, 10])
             .style(theme::action(t, false))
             .on_press_maybe((!state.cuts_locked).then_some(Msg::CutStart)),
-        button(label("Cut end (O)").size(13))
+        button(label(tr!("Cut end (O)")).size(13))
             .padding([5, 10])
             .style(theme::action(t, state.cut_in.is_some()))
             .on_press_maybe(state.cut_in.is_some().then_some(Msg::CutEnd)),
@@ -1158,13 +1205,13 @@ fn controls<'a>(
         );
     }
     if state.tracks.is_empty() {
-        tracks = tracks.push(label("No subtitles").size(12).color(t.faint));
+        tracks = tracks.push(label(tr!("No subtitles")).size(12).color(t.faint));
     }
     tracks = tracks.push(
         button(
             row![
                 icons::icon(icons::REFRESH, 13.0, t.text),
-                label("Refresh").size(13)
+                label(tr!("Refresh")).size(13)
             ]
             .spacing(5)
             .align_y(Alignment::Center),
@@ -1178,10 +1225,10 @@ fn controls<'a>(
         state.chapters.is_empty(),
         state.chapters_stale,
     ) {
-        (Some(done), ..) => format!("Finding chapters... {}", crate::jobs::percent_text(done)),
-        (None, true, _) => "Find chapters".to_string(),
-        (None, false, true) => "Chapters out of date: find again".to_string(),
-        (None, false, false) => "Find chapters again".to_string(),
+        (Some(done), ..) => tr!("Finding chapters... {0}", crate::jobs::percent_text(done)),
+        (None, true, _) => tr!("Find chapters").to_string(),
+        (None, false, true) => tr!("Chapters out of date: find again").to_string(),
+        (None, false, false) => tr!("Find chapters again").to_string(),
     };
     tracks = tracks.push(
         button(label(find_label).size(13))
@@ -1190,8 +1237,8 @@ fn controls<'a>(
             .style(theme::action(t, false)),
     );
     let export_label = match exporting {
-        Some(done) => format!("Exporting... {}", crate::jobs::percent_text(done)),
-        None => "Export video".to_string(),
+        Some(done) => tr!("Exporting... {0}", crate::jobs::percent_text(done)),
+        None => tr!("Export video").to_string(),
     };
     tracks = tracks.push(
         button(label(export_label).size(13))
@@ -1206,7 +1253,7 @@ fn controls<'a>(
             label(status)
                 .size(12)
                 .color(t.text)
-                .width(Length::Fixed(58.0)),
+                .width(Length::Fixed(96.0)),
             tracks,
             space::horizontal(),
             label(chapter_title)
@@ -1338,7 +1385,11 @@ fn subtitle(line: &str, strength: f32) -> Element<'_, Msg> {
 /// Audio files: the current line among its neighbours, each one a place to jump to.
 fn transcript_area<'a>(state: &'a State, t: Tokens) -> Element<'a, Msg> {
     let Some(track) = state.tracks.get(state.active) else {
-        return message_area(t, "This file has sound only, and no subtitles yet.", None);
+        return message_area(
+            t,
+            tr!("This file has sound only, and no subtitles yet."),
+            None,
+        );
     };
     let current = track.cue_index_at(state.position);
     let around = current.unwrap_or_else(|| {
@@ -1418,10 +1469,10 @@ pub fn view<'a>(
         Phase::Idle | Phase::Opening => black(space().into()),
         Phase::NoFfmpeg => message_area(
             tokens,
-            "Playback needs ffmpeg, which isn't installed yet.",
-            Some("Check again"),
+            tr!("Playback needs ffmpeg, which isn't installed yet."),
+            Some(tr!("Check again")),
         ),
-        Phase::Failed(reason) => message_area(tokens, reason, Some("Try again")),
+        Phase::Failed(reason) => message_area(tokens, reason, Some(tr!("Try again"))),
         Phase::Playing => {
             let main = if state.has_video {
                 video_area(state)

@@ -157,6 +157,24 @@ pub fn info_tip<'a, M: 'a>(tip: &'a str, t: Tokens) -> Element<'a, M> {
     .into()
 }
 
+/// `content` (an icon-only button, say) with `tip` shown under it on hover, so a button with no words still says what
+/// it does.
+pub fn tip<'a, M: 'a>(
+    content: impl Into<Element<'a, M>>,
+    tip: &'a str,
+    t: Tokens,
+) -> Element<'a, M> {
+    tooltip(
+        content,
+        container(text(tip).size(12).color(t.text))
+            .padding([4, 8])
+            .style(theme::toast(t)),
+        tooltip::Position::Bottom,
+    )
+    .gap(6)
+    .into()
+}
+
 /// The loading spinner as it is after `clock` seconds: a faint track with an arc running round it (call again with
 /// a later clock to animate it). Drawn as vector paths, so it stays sharp at any size and screen scale.
 pub fn spinner<'a, M: 'a>(clock: f32, size: f32, color: Color) -> Element<'a, M> {

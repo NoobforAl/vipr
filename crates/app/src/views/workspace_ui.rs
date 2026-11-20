@@ -1569,15 +1569,19 @@ impl App {
                 .style(theme::outline_btn(t))
                 .on_press_maybe(msg.map(Message::Workspace))
         };
-        let icon_btn = |icon: &'static str, msg: Option<Msg>| {
-            button(icons::icon(
-                icon,
-                14.0,
-                if msg.is_some() { t.text } else { t.faint },
-            ))
-            .padding(7)
-            .style(theme::outline_btn(t))
-            .on_press_maybe(msg.map(Message::Workspace))
+        let icon_btn = |icon: &'static str, tip: &'static str, msg: Option<Msg>| {
+            icons::tip(
+                button(icons::icon(
+                    icon,
+                    14.0,
+                    if msg.is_some() { t.text } else { t.faint },
+                ))
+                .padding(7)
+                .style(theme::outline_btn(t))
+                .on_press_maybe(msg.map(Message::Workspace)),
+                tip,
+                t,
+            )
         };
         let mut col = column![
             row![
@@ -1648,13 +1652,19 @@ impl App {
                         text(state).size(12).color(t.muted),
                         icon_btn(
                             icons::CHEVRON_UP,
+                            tr!("Move up"),
                             (at > 0).then_some(Msg::SeqMove(id, at, -1))
                         ),
                         icon_btn(
                             icons::CHEVRON_DOWN,
+                            tr!("Move down"),
                             (at + 1 < seq.items.len()).then_some(Msg::SeqMove(id, at, 1))
                         ),
-                        icon_btn(icons::X, Some(Msg::SeqRemoveItem(id, at))),
+                        icon_btn(
+                            icons::X,
+                            tr!("Remove from the combination"),
+                            Some(Msg::SeqRemoveItem(id, at))
+                        ),
                     ]
                     .spacing(8)
                     .align_y(Alignment::Center),
@@ -1701,20 +1711,29 @@ impl App {
             return None;
         }
         let at = open.data.clips.iter().position(|c| c.id == clip)?;
-        let arrow = |icon: &'static str, by: isize, enabled: bool| {
-            button(icons::icon(
-                icon,
-                14.0,
-                if enabled { t.text } else { t.faint },
-            ))
-            .padding(6)
-            .style(theme::outline_btn(t))
-            .on_press_maybe(enabled.then_some(Message::Workspace(Msg::Move(job, by))))
+        let arrow = |icon: &'static str, tip: &'static str, by: isize, enabled: bool| {
+            icons::tip(
+                button(icons::icon(
+                    icon,
+                    14.0,
+                    if enabled { t.text } else { t.faint },
+                ))
+                .padding(6)
+                .style(theme::outline_btn(t))
+                .on_press_maybe(enabled.then_some(Message::Workspace(Msg::Move(job, by)))),
+                tip,
+                t,
+            )
         };
         Some(
             column![
-                arrow(icons::CHEVRON_UP, -1, at > 0),
-                arrow(icons::CHEVRON_DOWN, 1, at + 1 < open.data.clips.len()),
+                arrow(icons::CHEVRON_UP, tr!("Move up"), -1, at > 0),
+                arrow(
+                    icons::CHEVRON_DOWN,
+                    tr!("Move down"),
+                    1,
+                    at + 1 < open.data.clips.len()
+                ),
             ]
             .into(),
         )

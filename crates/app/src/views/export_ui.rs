@@ -703,10 +703,14 @@ pub fn view(state: &State, t: Tokens) -> Element<'_, Msg> {
     let header = row![
         text(tr!("Export")).size(18).color(t.text),
         space::horizontal(),
-        button(icons::icon(icons::X, 16.0, t.text))
-            .padding(8)
-            .style(theme::ghost(t))
-            .on_press(Msg::Close),
+        icons::tip(
+            button(icons::icon(icons::X, 16.0, t.text))
+                .padding(8)
+                .style(theme::ghost(t))
+                .on_press(Msg::Close),
+            tr!("Close"),
+            t,
+        ),
     ]
     .align_y(Alignment::Center);
 

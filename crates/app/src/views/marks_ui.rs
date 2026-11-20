@@ -799,21 +799,29 @@ fn cue_row<'a>(
     .on_press(Msg::Jump(cue.start));
 
     let flagged = find_flag(marks(state), cue.id).is_some();
-    let flag = button(icons::icon(
+    let flag = icons::tip(
+        button(icons::icon(
+            if flagged {
+                icons::FLAG_SOLID
+            } else {
+                icons::FLAG
+            },
+            16.0,
+            if flagged { t.warn } else { t.muted },
+        ))
+        .padding(7)
+        .style(theme::flat(t, false))
+        .on_press_maybe(state.store.is_some().then_some(Msg::ToggleFlag {
+            cue: cue.id,
+            time: cue.start,
+        })),
         if flagged {
-            icons::FLAG_SOLID
+            tr!("Remove the flag")
         } else {
-            icons::FLAG
+            tr!("Flag this line")
         },
-        16.0,
-        if flagged { t.warn } else { t.muted },
-    ))
-    .padding(7)
-    .style(theme::flat(t, false))
-    .on_press_maybe(state.store.is_some().then_some(Msg::ToggleFlag {
-        cue: cue.id,
-        time: cue.start,
-    }));
+        t,
+    );
 
     let strength = glow(state, index);
     container(row![jump, flag].align_y(Alignment::Center))
@@ -868,10 +876,14 @@ fn mark_row<'a>(state: &'a State, mark: &'a Mark, height: f32, t: Tokens) -> Ele
             .padding([2, 6])
             .style(theme::flat(t, false))
             .on_press(Msg::EditNote(mark.id)),
-        button(icons::icon(icons::CLOSE, 13.0, t.muted))
-            .padding(5)
-            .style(theme::flat(t, false))
-            .on_press(Msg::AskRemove(mark.id)),
+        icons::tip(
+            button(icons::icon(icons::CLOSE, 13.0, t.muted))
+                .padding(5)
+                .style(theme::flat(t, false))
+                .on_press(Msg::AskRemove(mark.id)),
+            tr!("Remove"),
+            t,
+        ),
     ]
     .spacing(4)
     .align_y(Alignment::Center);
