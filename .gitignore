@@ -44,3 +44,7 @@ __pycache__/
 *.pyc
 
 Sample-Videos/
+.claude/
+
+# editor settings kept on this computer only
+.zed/

@@ -14,7 +14,7 @@ RUFF := uvx ruff
 TAPLO := uvx taplo
 
 .DEFAULT_GOAL := help
-.PHONY: help dev run build workers workers-all package setup setup-cuda fix lint test bench check models gpu clean
+.PHONY: help dev run build workers workers-all package setup setup-cuda fix lint test bench check outdated models gpu clean
 
 define HELP_TEXT
 ViPr commands
@@ -29,6 +29,7 @@ Code quality
   make test      Run all Rust tests
   make bench     Run the engine benchmarks (resampling, subtitle parsing)
   make check     lint + test, for use before a commit
+  make outdated  Show which Rust and Python packages have a newer version, changing nothing
 
 Build
   make build     Build the app and the CLI tools (debug)
@@ -91,6 +92,16 @@ bench:
 	cargo bench -p engine
 
 check: lint test
+
+# Dry runs: nothing is written. Rust lists what `cargo update` would change (new patch/minor versions) and, as
+# "Unchanged ... (available: ...)", the packages whose newest version needs a Cargo.toml change (a major update).
+# Python lists what `uv lock --upgrade` would change in the test bench (scripts/).
+# To apply: `cargo update`, `uv lock --upgrade --project scripts`, and edit Cargo.toml for the majors.
+outdated:
+	@echo "== Rust packages =="
+	cargo update --dry-run --verbose
+	@echo "== Python packages (scripts/) =="
+	uv lock --upgrade --dry-run --project scripts
 
 # --- Build -----------------------------------------------------------------------------------
 
