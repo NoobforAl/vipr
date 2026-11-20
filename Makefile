@@ -1,8 +1,9 @@
 # ViPr developer commands. Run `make` to list them.
 #
 # Recipes are single plain commands, so they work the same from PowerShell, cmd and Git Bash.
-# Needs: cargo, uv (for ruff and taplo). `make workers` / `make package` also need MSVC, CMake and,
-# for BACKEND=cuda, the CUDA toolkit (run `make setup` once for libclang).
+# Needs: cargo, uv (for ruff and taplo). `make workers` / `make package` also need MSVC, CMake and (run `make setup`
+# once for libclang), for BACKEND=cuda, CUDA: either an installed toolkit (CUDA_PATH set) or the parts that
+# `make setup-cuda` downloads, which the build then uses by itself.
 
 # GPU backend for the worker builds: cuda | vulkan | cpu (`make package` also takes all)
 BACKEND ?= cuda
@@ -13,7 +14,7 @@ RUFF := uvx ruff
 TAPLO := uvx taplo
 
 .DEFAULT_GOAL := help
-.PHONY: help dev run build workers workers-all package setup fix lint test bench check models gpu clean
+.PHONY: help dev run build workers workers-all package setup setup-cuda fix lint test bench check models gpu clean
 
 define HELP_TEXT
 ViPr commands
@@ -35,6 +36,7 @@ Build
   make workers-all  Build them for CUDA, Vulkan and CPU: the app falls back from one to the next
   make package   Assemble dist/<backend>/ with that backend's workers and the CPU ones (BACKEND=$(BACKEND) or all)
   make setup     One-time setup: download libclang 18 for the worker builds
+  make setup-cuda  Download just the CUDA parts the CUDA workers need (about 0.5 GB), no installer; make workers does it by itself
   make clean     Delete target/ (the next worker build takes minutes)
 
 Tools
@@ -111,6 +113,9 @@ package:
 
 setup:
 	powershell -NoProfile -ExecutionPolicy Bypass -File scripts/setup-build-tools.ps1
+
+setup-cuda:
+	powershell -NoProfile -ExecutionPolicy Bypass -File scripts/setup-cuda.ps1
 
 clean:
 	cargo clean

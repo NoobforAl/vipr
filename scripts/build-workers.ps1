@@ -23,6 +23,38 @@ Set-Location $root
 
 if (-not (Test-Path 'tools\libclang18\clang\native\libclang.dll')) { & "$PSScriptRoot\setup-build-tools.ps1" }
 if ($Backend -eq 'cuda' -and $CudaArchitectures) { $env:CMAKE_CUDA_ARCHITECTURES = $CudaArchitectures }
+
+# Imports the environment Visual Studio's C++ tools set up (what a "Developer PowerShell" does), unless it is there.
+function Enter-MsvcEnvironment {
+    if (Get-Command cl.exe -ErrorAction SilentlyContinue) { return }
+    $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+    $vs = $null
+    if (Test-Path $vswhere) {
+        $vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+    }
+    if (-not $vs) { throw 'Visual Studio with the C++ tools was not found (needed to compile the workers).' }
+    $bat = Join-Path $vs 'VC\Auxiliary\Build\vcvars64.bat'
+    cmd /c "`"$bat`" >nul && set" | ForEach-Object {
+        if ($_ -match '^([^=]+)=(.*)$') { Set-Item "env:$($Matches[1])" $Matches[2] }
+    }
+    # Visual Studio brings its own Ninja
+    if (-not (Get-Command ninja -ErrorAction SilentlyContinue)) {
+        $ninja = Join-Path $vs 'Common7\IDE\CommonExtensions\Microsoft\CMake\Ninja'
+        if (Test-Path $ninja) { $env:PATH = "$ninja;$env:PATH" }
+    }
+}
+
+if ($Backend -eq 'cuda' -and -not $env:CUDA_PATH) {
+    # No CUDA toolkit installed: build with the parts setup-cuda.ps1 downloads (tools\cuda13). The Visual Studio
+    # generator needs NVIDIA's installer to have set Visual Studio up for CUDA, so Ninja builds this one instead.
+    if (-not (Test-Path 'tools\cuda13\bin\nvcc.exe')) { & "$PSScriptRoot\setup-cuda.ps1" }
+    $env:CUDA_PATH = Join-Path $root 'tools\cuda13'
+    $env:PATH = "$env:CUDA_PATH\bin;$env:PATH"
+    Enter-MsvcEnvironment
+    if (-not (Get-Command ninja -ErrorAction SilentlyContinue)) { throw 'Ninja was not found. Install it with: winget install Ninja-build.Ninja' }
+    $env:CMAKE_GENERATOR = 'Ninja'
+    "Building with the CUDA parts in $env:CUDA_PATH (Ninja)"
+}
 $features = if ($Backend -eq 'cpu') { @() } else { @('--features', $Backend) }
 cargo build --release -p asr-worker -p llm-worker @features
 if ($LASTEXITCODE -ne 0) { throw "build failed (asr-worker / llm-worker, $Backend)" }
