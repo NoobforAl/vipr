@@ -5,3 +5,4 @@ pub mod jobs;
 pub mod pipeline;
 pub mod saver;
 pub mod secret;
+pub mod worker_exit;

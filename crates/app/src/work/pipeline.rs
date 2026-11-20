@@ -250,9 +250,15 @@ pub(crate) fn run_worker_with_env(
     if CANCELLED.load(Ordering::SeqCst) {
         return Err("Cancelled".into());
     }
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| tr!("could not start {name}: {e}"))?;
+    let mut child = cmd.spawn().map_err(|e| match e.kind() {
+        std::io::ErrorKind::NotFound => tr!(
+            "ViPr cannot find {name}. It belongs in the same folder as the app: reinstall ViPr to put it back."
+        ),
+        std::io::ErrorKind::PermissionDenied => tr!(
+            "Windows or your antivirus did not let {name} start. Allow ViPr's folder in your antivirus and try again."
+        ),
+        _ => tr!("could not start {name}: {e}"),
+    })?;
     let tracked = Tracked::new(child.id());
     let stdout = child.stdout.take().ok_or(tr!("no worker output"))?;
 
@@ -285,11 +291,7 @@ pub(crate) fn run_worker_with_env(
         return Err(e);
     }
     if !status.success() {
-        return Err(tr!(
-            "{name} stopped unexpectedly (exit code {0:?}); details: {1}",
-            status.code(),
-            log.display()
-        ));
+        return Err(crate::worker_exit::explain(&name, status, log));
     }
     done.ok_or_else(|| tr!("{name} finished without a result"))
 }

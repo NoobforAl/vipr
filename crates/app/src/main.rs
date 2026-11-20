@@ -17,7 +17,7 @@ mod work;
 // The folders only organise the files; every module is still reached as `crate::<module>`.
 use ui::{fade, i18n, icons, kbutton, progress, theme};
 use views::{cloud_ui, export_ui, import_ui, marks_ui, profiles_ui, review_ui, workspace_ui};
-use work::{export, jobs, pipeline, saver, secret};
+use work::{export, jobs, pipeline, saver, secret, worker_exit};
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
