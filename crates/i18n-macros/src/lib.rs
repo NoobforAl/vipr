@@ -1,4 +1,4 @@
-//! `tr!` and `trn!`: the app's interface text, translated at run time (see `app/src/i18n.rs`).
+//! `tr!` and `trn!`: the app's interface text, translated at run time (see `app/src/ui/i18n.rs`).
 //!
 //! The English text is the key, so `tr!` replaces a literal or a `format!` without other changes:
 //!

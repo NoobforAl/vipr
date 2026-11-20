@@ -1,6 +1,6 @@
 //! Which audio track does ASR use, compared with `-map 0:a:K`?
 //!
-//! Runs the same symphonia call as `crates/engine/src/audio.rs` (`default_track(TrackType::Audio)`), decodes a window,
+//! Runs the same symphonia call as `crates/engine/src/media/audio.rs` (`default_track(TrackType::Audio)`), decodes a window,
 //! and correlates it with each ffmpeg track and with ffmpeg's own default choice (the ASR fallback has no `-map`).
 //! Prints numbers only, no audio leaves this program.
 //!

@@ -8,26 +8,16 @@
 // `make dev`'s backtraces; a release build's panics still reach `panic.log` (see `log_panics`).
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-mod cloud_ui;
-mod export;
-mod export_ui;
-mod fade;
-mod i18n;
-mod icons;
-mod import_ui;
-mod jobs;
-mod kbutton;
-mod marks_ui;
 mod out;
-mod pipeline;
 mod player;
-mod profiles_ui;
-mod progress;
-mod review_ui;
-mod saver;
-mod secret;
-mod theme;
-mod workspace_ui;
+mod ui;
+mod views;
+mod work;
+
+// The folders only organise the files; every module is still reached as `crate::<module>`.
+use ui::{fade, i18n, icons, kbutton, progress, theme};
+use views::{cloud_ui, export_ui, import_ui, marks_ui, profiles_ui, review_ui, workspace_ui};
+use work::{export, jobs, pipeline, saver, secret};
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;

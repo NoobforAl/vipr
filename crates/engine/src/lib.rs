@@ -3,33 +3,21 @@
 //! Phase 1 contains the model registry and the downloader. Audio, ASR, diarization,
 //! refine, translate and export stages are added in later phases (see PLAN.md).
 
-pub mod audio;
-pub mod chapters;
-pub mod compare;
-pub mod cuts;
-pub mod diar;
-pub mod diff;
-pub mod download;
-pub mod fsio;
-pub mod history;
-pub mod lang;
-pub mod marks;
-pub mod openrouter;
-pub mod profiles;
-pub mod project;
-pub mod prompts;
-pub mod registry;
-pub mod sanitize;
-pub mod settings;
-pub mod style;
-pub mod subalign;
-pub mod subparse;
-pub mod subtitles;
-pub mod tools;
-pub mod transcript;
-pub mod translate;
-pub mod voices;
-pub mod workspace;
+mod ai;
+mod media;
+mod models;
+mod store;
+mod subs;
+mod text;
+
+// The folders above only organise the files. Every module is still reached as `engine::<module>`
+// (and `crate::<module>` inside this crate), so the groups can change without touching callers.
+pub use ai::{chapters, compare, openrouter, prompts, translate};
+pub use media::{audio, cuts, diar};
+pub use models::{download, registry, tools};
+pub use store::{fsio, history, marks, profiles, project, settings, voices, workspace};
+pub use subs::{style, subalign, subparse, subtitles};
+pub use text::{diff, lang, sanitize, transcript};
 
 /// Folder name under the per-user data / config dirs (`%LOCALAPPDATA%\ViPr`, ...).
 pub const APP_DIR_NAME: &str = "ViPr";
