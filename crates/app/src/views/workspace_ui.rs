@@ -1031,6 +1031,14 @@ impl App {
                 .on_press_maybe(msg.map(Message::Workspace))
                 .into()
         };
+        // the less common actions have no border until the pointer is over them, so New, Open and Save stand out
+        let quiet = |label: &'static str, msg: Option<Msg>| -> Element<'static, Message> {
+            button(text(label).size(13))
+                .padding([6, 12])
+                .style(theme::ghost(t))
+                .on_press_maybe(msg.map(Message::Workspace))
+                .into()
+        };
         let name = ws
             .open
             .as_ref()
@@ -1069,13 +1077,13 @@ impl App {
             );
         }
         items.push(small(tr!("Save"), can_save.then_some(Msg::Save)));
-        items.push(small(tr!("Save as..."), has_clips.then_some(Msg::SaveAs)));
-        items.push(small(tr!("Undo"), ws.undo.next_undo().map(|_| Msg::Undo)));
-        items.push(small(tr!("Redo"), ws.undo.next_redo().map(|_| Msg::Redo)));
+        items.push(quiet(tr!("Save as..."), has_clips.then_some(Msg::SaveAs)));
+        items.push(quiet(tr!("Undo"), ws.undo.next_undo().map(|_| Msg::Undo)));
+        items.push(quiet(tr!("Redo"), ws.undo.next_redo().map(|_| Msg::Redo)));
         items.push(
             button(text(tr!("History")).size(13))
                 .padding([6, 12])
-                .style(theme::outline_btn(t))
+                .style(theme::ghost(t))
                 .on_press_maybe(
                     ws.open
                         .is_some()
@@ -1084,11 +1092,16 @@ impl App {
                 .into(),
         );
         // The row wraps, so on a narrow window the buttons drop to a second line instead of running off the edge.
-        let bar = row(items)
-            .spacing(8)
-            .align_y(Alignment::Center)
-            .wrap()
-            .vertical_spacing(8);
+        let bar = container(
+            row(items)
+                .spacing(6)
+                .align_y(Alignment::Center)
+                .wrap()
+                .vertical_spacing(6),
+        )
+        .padding([8, 12])
+        .width(Length::Fill)
+        .style(theme::card(t));
 
         let mut col = column![bar].spacing(10);
         if let Some((_, clips)) = &ws.restorable {
@@ -1246,11 +1259,10 @@ impl App {
         // projects opened lately
         let mut recent = column![].spacing(8);
         if ws.recent.is_empty() {
-            recent = recent.push(
-                text(tr!("Projects you save or open will be listed here."))
-                    .size(13)
-                    .color(t.muted),
-            );
+            recent = recent.push(empty_state(
+                tr!("Projects you save or open will be listed here."),
+                t,
+            ));
         }
         for path in &ws.recent {
             let is_open = ws
@@ -1300,12 +1312,10 @@ impl App {
         let history: Element<'_, Message> = if ws.open.is_some() {
             self.ws_history(t)
         } else {
-            text(tr!(
-                "Open or start a project to see what has happened in it."
-            ))
-            .size(13)
-            .color(t.muted)
-            .into()
+            empty_state(
+                tr!("Open or start a project to see what has happened in it."),
+                t,
+            )
         };
 
         scrollable(
@@ -1331,25 +1341,23 @@ impl App {
 
     /// The open project's known voices, with Rename and Forget; an explanation where there are none.
     fn ws_voices(&self, t: Tokens) -> Element<'_, Message> {
-        let note = |s: &'static str| text(s).size(13).color(t.muted);
+        let note = |s: &'static str| empty_state(s, t);
         let open = self.workspace.open.as_ref();
         if open.is_none_or(Open::temporary) {
-            return note(
-                tr!("Save the project to keep known voices. They are stored next to the project file, so an unsaved \
-                 project has none."),
-            )
-            .into();
+            return note(tr!(
+                "Save the project to keep known voices. They are stored next to the project file, so an unsaved \
+                 project has none."
+            ));
         }
         let library = match &self.workspace.voices {
             Some((path, library)) if open.is_some_and(|o| &o.path == path) => library,
-            _ => return note(tr!("No known voices yet.")).into(),
+            _ => return note(tr!("No known voices yet.")),
         };
         if library.voices.is_empty() {
-            return note(
-                tr!("No known voices yet. In a transcript, type a speaker's name and press the bookmark next to it: later \
-                 recordings in this project then name that speaker by themselves."),
-            )
-            .into();
+            return note(tr!(
+                "No known voices yet. In a transcript, type a speaker's name and press the bookmark next to it: later \
+                 recordings in this project then name that speaker by themselves."
+            ));
         }
         let mut list = column![
             text(tr!(
@@ -1811,6 +1819,22 @@ async fn save_project_as(name: String) -> Option<PathBuf> {
         .save_file()
         .await
         .map(|f| f.path().to_path_buf())
+}
+
+/// What a section says when it has nothing to show yet: a quiet card with a mark, instead of a bare line of text.
+fn empty_state<'a>(message: &'a str, t: Tokens) -> Element<'a, Message> {
+    container(
+        row![
+            icons::icon(icons::INFO, 16.0, t.faint),
+            text(message).size(13).color(t.muted).width(Length::Fill),
+        ]
+        .spacing(12)
+        .align_y(Alignment::Center),
+    )
+    .padding([14, 16])
+    .width(Length::Fill)
+    .style(theme::card(t))
+    .into()
 }
 
 #[cfg(test)]

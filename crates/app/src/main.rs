@@ -2767,11 +2767,11 @@ impl App {
             text(tr!("Open a saved result:")).size(13).color(t.muted),
             button(text(tr!("Folder...")).size(13))
                 .padding([6, 12])
-                .style(theme::outline_btn(t))
+                .style(theme::ghost(t))
                 .on_press(Message::OpenResult { folder: true }),
             button(text(tr!("File...")).size(13))
                 .padding([6, 12])
-                .style(theme::outline_btn(t))
+                .style(theme::ghost(t))
                 .on_press(Message::OpenResult { folder: false }),
         ]
         .spacing(6)
@@ -2780,8 +2780,7 @@ impl App {
         let mut page = column![
             header,
             self.ws_bar(t),
-            open_saved,
-            jobs::view(&self.queue, t, self.epoch.elapsed().as_secs_f32()).map(Message::Jobs)
+            jobs::view(&self.queue, t, self.epoch.elapsed().as_secs_f32()).map(Message::Jobs),
         ]
         .spacing(18);
 
@@ -2819,6 +2818,8 @@ impl App {
         if let Some(combinations) = self.ws_combinations(t) {
             page = page.push(combinations);
         }
+        // last, and quiet: opening a result made earlier is rarer than adding files
+        page = page.push(open_saved);
 
         scrollable(
             container(page)

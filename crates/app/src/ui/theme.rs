@@ -1,5 +1,6 @@
-//! Design tokens and widget styles. The look follows Adobe Premiere Pro: flat neutral grey panels, black gaps between
-//! them, tight corners and one strong blue.
+//! Design tokens and widget styles. Three layers of soft neutral grey: the window chrome (sidebar and title bar) is
+//! the darkest, the page is a step lighter and the cards on it a step lighter again, so a card reads as raised without
+//! a heavy edge. Corners are rounded the same way on buttons, inputs and cards, and there is one blue.
 
 use iced::theme::Palette;
 use iced::widget::{
@@ -10,8 +11,12 @@ use iced::{Background, Border, Color, Shadow, Theme, border};
 #[derive(Clone, Copy, Debug)]
 pub struct Tokens {
     pub dark: bool,
+    /// The page behind the content.
     pub bg: Color,
+    /// The window chrome: sidebar and title bar.
     pub surface: Color,
+    /// Cards and dialogs: a step lighter than the page (white on a light page).
+    pub raised: Color,
     pub hover: Color,
     /// Hairlines and tracks.
     pub rule: Color,
@@ -37,43 +42,42 @@ const fn hex(v: u32) -> Color {
     Color::from_rgb8((v >> 16) as u8, (v >> 8) as u8, v as u8)
 }
 
-/// Measured from Adobe Premiere Pro's own window: its panels, black gaps, wells, control grey, text and two blues. Two
-/// values differ on purpose: `faint` is lighter than Premiere's 0x616161, which is too dim for small text, and `bubble`
-/// is ours, since Premiere has no cards to take it from.
 pub const DARK: Tokens = Tokens {
     dark: true,
-    bg: hex(0x1D1D1D),
-    surface: hex(0x1D1D1D),
-    hover: hex(0x303030),
-    rule: hex(0x303030),
-    gutter: hex(0x000000),
-    well: hex(0x0E0E0E),
-    text: hex(0xD0D0D0),
-    muted: hex(0xB0B0B0),
-    faint: hex(0x8A8A8A),
-    accent: hex(0x4096F3),
-    accent_fill: hex(0x066CE7),
+    bg: hex(0x17171A),
+    surface: hex(0x101012),
+    raised: hex(0x1F1F23),
+    hover: hex(0x2A2A30),
+    rule: hex(0x2B2B31),
+    gutter: hex(0x25252A),
+    well: hex(0x111113),
+    text: hex(0xE6E6EA),
+    muted: hex(0xA6A6B0),
+    faint: hex(0x8A8A95),
+    accent: hex(0x6AA9FF),
+    accent_fill: hex(0x2E6BEA),
     on_accent: hex(0xFFFFFF),
     ok: hex(0x7BCF95),
     warn: hex(0xE2BA55),
     bad: hex(0xE57A7A),
-    bubble: hex(0x252525),
+    bubble: hex(0x202024),
 };
 
-/// The same neutral greys and blue, for a light window.
+/// The same layers and blue, for a light window: a light grey page with white cards on it.
 pub const LIGHT: Tokens = Tokens {
     dark: false,
-    bg: hex(0xF5F5F5),
-    surface: hex(0xEDEDED),
-    hover: hex(0xE1E1E1),
-    rule: hex(0xD4D4D4),
-    gutter: hex(0xC4C4C4),
-    well: hex(0xFFFFFF),
-    text: hex(0x1F1F1F),
-    muted: hex(0x505050),
-    faint: hex(0x6B6B6B),
-    accent: hex(0x0A5BC2),
-    accent_fill: hex(0x066CE7),
+    bg: hex(0xF6F6F8),
+    surface: hex(0xECECF0),
+    raised: hex(0xFFFFFF),
+    hover: hex(0xE6E6EB),
+    rule: hex(0xDEDEE4),
+    gutter: hex(0xD4D4DB),
+    well: hex(0xF1F1F5),
+    text: hex(0x1C1C20),
+    muted: hex(0x52525B),
+    faint: hex(0x61616C),
+    accent: hex(0x1D5FD1),
+    accent_fill: hex(0x2E6BEA),
     on_accent: hex(0xFFFFFF),
     ok: hex(0x19703B),
     warn: hex(0x845D00),
@@ -84,9 +88,11 @@ pub const LIGHT: Tokens = Tokens {
 /// The player page in any app theme: dark, as an editor's panels are.
 pub const PLAYER: Tokens = DARK;
 
-pub const RADIUS_S: f32 = 4.0;
-pub const RADIUS_M: f32 = 6.0;
-pub const RADIUS_L: f32 = 8.0;
+pub const RADIUS_S: f32 = 6.0;
+pub const RADIUS_M: f32 = 10.0;
+pub const RADIUS_L: f32 = 14.0;
+/// Buttons, inputs and pickers.
+pub const RADIUS_CONTROL: f32 = 8.0;
 pub const PILL: f32 = 999.0;
 
 impl Tokens {
@@ -139,10 +145,10 @@ fn outline(c: Color, radius: f32) -> Border {
 
 // ------------------------------------------------------------------ containers
 
-/// Raised panel: surface colour, hairline border.
+/// Raised panel: the raised colour, hairline border.
 pub fn card(t: Tokens) -> impl Fn(&Theme) -> container::Style {
     move |_| container::Style {
-        background: Some(Background::Color(t.surface)),
+        background: Some(Background::Color(t.raised)),
         border: outline(t.rule, RADIUS_M),
         ..Default::default()
     }
@@ -151,7 +157,7 @@ pub fn card(t: Tokens) -> impl Fn(&Theme) -> container::Style {
 /// A card floating over the page, so it is told apart from what's under it.
 pub fn toast(t: Tokens) -> impl Fn(&Theme) -> container::Style {
     move |_| container::Style {
-        background: Some(Background::Color(t.surface)),
+        background: Some(Background::Color(t.raised)),
         border: outline(t.rule, RADIUS_M),
         shadow: Shadow {
             color: Color::from_rgba(0.0, 0.0, 0.0, 0.45),
@@ -229,7 +235,7 @@ pub fn scrim() -> impl Fn(&Theme) -> container::Style {
 
 pub fn dialog(t: Tokens) -> impl Fn(&Theme) -> container::Style {
     move |_| container::Style {
-        background: Some(Background::Color(t.bg)),
+        background: Some(Background::Color(t.raised)),
         border: outline(t.rule, RADIUS_L),
         shadow: Shadow {
             color: Color {
@@ -261,7 +267,7 @@ pub fn primary(t: Tokens) -> impl Fn(&Theme, button::Status) -> button::Style {
                 background: Some(Background::Color(t.hover)),
                 text_color: t.faint,
                 border: Border {
-                    radius: border::radius(PILL),
+                    radius: border::radius(RADIUS_CONTROL),
                     ..Default::default()
                 },
                 ..Default::default()
@@ -271,7 +277,7 @@ pub fn primary(t: Tokens) -> impl Fn(&Theme, button::Status) -> button::Style {
             background: Some(Background::Color(press_dim(t.accent_fill, status, t))),
             text_color: t.on_accent,
             border: Border {
-                radius: border::radius(PILL),
+                radius: border::radius(RADIUS_CONTROL),
                 ..Default::default()
             },
             ..Default::default()
@@ -297,7 +303,7 @@ pub fn outline_btn(t: Tokens) -> impl Fn(&Theme, button::Status) -> button::Styl
         button::Style {
             background: bg,
             text_color: fg,
-            border: outline(edge, RADIUS_S),
+            border: outline(edge, RADIUS_CONTROL),
             ..Default::default()
         }
     }
@@ -317,7 +323,7 @@ pub fn ghost(t: Tokens) -> impl Fn(&Theme, button::Status) -> button::Style {
             background: bg,
             text_color: fg,
             border: Border {
-                radius: border::radius(RADIUS_S),
+                radius: border::radius(RADIUS_CONTROL),
                 ..Default::default()
             },
             ..Default::default()
@@ -334,7 +340,7 @@ pub fn nav_item(t: Tokens, active: bool) -> impl Fn(&Theme, button::Status) -> b
             background: bg,
             text_color: if active { t.text } else { t.muted },
             border: Border {
-                radius: border::radius(RADIUS_S),
+                radius: border::radius(RADIUS_CONTROL),
                 ..Default::default()
             },
             ..Default::default()
@@ -355,7 +361,10 @@ pub fn segment(t: Tokens, selected: bool) -> impl Fn(&Theme, button::Status) -> 
                 Color::TRANSPARENT
             })),
             text_color: if selected { t.on_accent } else { t.muted },
-            border: outline(if selected { t.accent_fill } else { t.rule }, RADIUS_S),
+            border: outline(
+                if selected { t.accent_fill } else { t.rule },
+                RADIUS_CONTROL,
+            ),
             ..Default::default()
         }
     }
@@ -550,7 +559,7 @@ pub fn input(t: Tokens) -> impl Fn(&Theme, text_input::Status) -> text_input::St
         };
         text_input::Style {
             background: Background::Color(t.well),
-            border: outline(border_color, RADIUS_S),
+            border: outline(border_color, RADIUS_CONTROL),
             icon: t.muted,
             placeholder: t.faint,
             value: t.text,
@@ -571,7 +580,7 @@ pub fn pick(t: Tokens) -> impl Fn(&Theme, pick_list::Status) -> pick_list::Style
             placeholder_color: t.faint,
             handle_color: t.muted,
             background: Background::Color(t.well),
-            border: outline(border_color, RADIUS_S),
+            border: outline(border_color, RADIUS_CONTROL),
         }
     }
 }
@@ -579,8 +588,8 @@ pub fn pick(t: Tokens) -> impl Fn(&Theme, pick_list::Status) -> pick_list::Style
 /// The list that opens under a search box.
 pub fn search_menu(t: Tokens) -> impl Fn(&Theme) -> iced::overlay::menu::Style {
     move |_| iced::overlay::menu::Style {
-        background: Background::Color(t.surface),
-        border: outline(t.rule, RADIUS_S),
+        background: Background::Color(t.raised),
+        border: outline(t.rule, RADIUS_CONTROL),
         text_color: t.text,
         selected_text_color: t.on_accent,
         selected_background: Background::Color(t.accent_fill),
@@ -745,6 +754,14 @@ mod tests {
                 ("muted on bubble", t.muted, t.bubble),
                 ("faint on bg", t.faint, t.bg),
                 ("faint on surface", t.faint, t.surface),
+                ("text on raised", t.text, t.raised),
+                ("muted on raised", t.muted, t.raised),
+                ("muted on surface", t.muted, t.surface),
+                ("faint on raised", t.faint, t.raised),
+                ("accent on raised", t.accent, t.raised),
+                ("ok on raised", t.ok, t.raised),
+                ("warn on raised", t.warn, t.raised),
+                ("bad on raised", t.bad, t.raised),
                 ("accent on bg", t.accent, t.bg),
                 ("accent on surface", t.accent, t.surface),
                 ("button text on its fill", t.on_accent, t.accent_fill),
