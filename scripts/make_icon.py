@@ -1,13 +1,17 @@
 """Draw the ViPr app icon.  Needs Pillow.   python scripts/make_icon.py
 
-Same look as the brand mark inside the app: the soft accent blue (#8AB4F8 family) rounded square with the
-dark waveform from the sidebar icon. Output (assets/icon/):
-  vipr.svg          vector source of the same drawing
+The mark says what the app does: sound bars on the left turn into lines of text on the right (video / audio
+in, text out). It sits on the soft accent blue (#8AB4F8 family) rounded square used across the app.
+Output (assets/icon/):
+  vipr.svg          vector source (detailed version)
+  vipr-small.svg    bolder version for tiny sizes; used for the 18 px logo in the app title bar
   vipr-1024.png     master
   vipr-256.png      used as the window / taskbar icon inside the app
   vipr.ico          Windows icon with 16, 24, 32, 48, 64, 128 and 256 px (embedded into vipr.exe by build.rs)
 
-Small sizes get thicker bars so the glyph stays readable at 16 px.
+Every shape is a "pill" (a rounded bar) given as (x0, y0, x1, y1) on a 1024 grid. Sizes under 64 px use
+thicker shapes with wider spacing so the glyph stays readable at 16 px. The SVGs leave out the faint
+light edge that the PNG and ICO sizes of 64 px and up get.
 """
 
 from __future__ import annotations
@@ -16,17 +20,51 @@ import io
 import struct
 from pathlib import Path
 
-from PIL import Image, ImageDraw
+from PIL import Image, ImageChops, ImageDraw
 
 OUT = Path(__file__).resolve().parent.parent / "assets" / "icon"
 
-TOP = (160, 196, 252)  # gradient top    (#A0C4FC)
-BOTTOM = (104, 148, 232)  # gradient bottom (#6894E8)
+TOP = (166, 201, 253)  # gradient top    (#A6C9FD)
+BOTTOM = (98, 142, 230)  # gradient bottom (#628EE6)
 INK = (21, 23, 28)  # same dark as the app background (#15171C)
+INK_HEX = "#15171C"
 
-# the sidebar waveform: bars at x = 2, 6, 10, 14, 18, 22 with these (top, bottom) in a 24 x 24 grid
-BARS = [(10, 13), (6, 17), (3, 21), (8, 16), (5, 18), (10, 13)]
-BAR_X = [2, 6, 10, 14, 18, 22]
+MARGIN = 31
+RADIUS = 230
+
+
+def pill_v(cx: float, h: float, t: float, cy: float = 512) -> tuple[float, float, float, float]:
+    """Vertical pill centred on (cx, cy): total height h, thickness t."""
+    return (cx - t / 2, cy - h / 2, cx + t / 2, cy + h / 2)
+
+
+def pill_h(x0: float, x1: float, cy: float, t: float) -> tuple[float, float, float, float]:
+    """Horizontal pill from x0 to x1 (outer edges) at height cy."""
+    return (x0, cy - t / 2, x1, cy + t / 2)
+
+
+def shapes(small: bool) -> list[tuple[float, float, float, float]]:
+    if small:
+        t = 96
+        bars = [pill_v(cx, h, t) for cx, h in [(210, 300), (362, 580), (514, 400)]]
+        lines = [
+            pill_h(640, 846, 512 - 176, t),
+            pill_h(640, 846, 512, t),
+            pill_h(640, 770, 512 + 176, t),
+        ]
+    else:
+        t = 80
+        bars = [pill_v(cx, h, t) for cx, h in [(214, 240), (324, 520), (434, 360)]]
+        lines = [
+            pill_h(556, 826, 512 - 164, t),
+            pill_h(556, 826, 512, t),
+            pill_h(556, 724, 512 + 164, t),
+        ]
+    # fill more of the tile (the artwork above is drawn around the centre of the 1024 grid)
+    grow = 1.0 if small else 1.2
+    return [
+        tuple(512 + (v - 512) * grow for v in shape) for shape in bars + lines
+    ]
 
 
 def lerp(a: int, b: int, t: float) -> int:
@@ -37,43 +75,38 @@ def draw(size: int) -> Image.Image:
     """Render one icon at `size` px (4x supersampled, then reduced)."""
     ss = 4
     s = size * ss
+    k = s / 1024
     img = Image.new("RGBA", (s, s), (0, 0, 0, 0))
 
-    # gradient square, clipped to a rounded rectangle
-    grad = Image.new("RGBA", (s, s))
-    gp = grad.load()
+    # vertical gradient, clipped to the rounded square
+    column = Image.new("RGBA", (1, s))
+    cp = column.load()
     for y in range(s):
         t = y / (s - 1)
-        row = (
-            lerp(TOP[0], BOTTOM[0], t),
-            lerp(TOP[1], BOTTOM[1], t),
-            lerp(TOP[2], BOTTOM[2], t),
-            255,
-        )
-        for x in range(s):
-            gp[x, y] = row
+        cp[0, y] = tuple(lerp(TOP[i], BOTTOM[i], t) for i in range(3)) + (255,)
+    grad = column.resize((s, s))
     mask = Image.new("L", (s, s), 0)
-    margin = s * 0.03
     ImageDraw.Draw(mask).rounded_rectangle(
-        [margin, margin, s - margin, s - margin], radius=s * 0.225, fill=255
+        [MARGIN * k, MARGIN * k, s - MARGIN * k, s - MARGIN * k], radius=RADIUS * k, fill=255
     )
     img.paste(grad, (0, 0), mask)
 
-    # waveform
-    d = ImageDraw.Draw(img)
-    glyph_w = s * (0.60 if size >= 64 else 0.66)
-    unit = glyph_w / 22.0
-    thick = (2.7 if size >= 64 else 3.5) * unit
-    cx, cy = s / 2, s / 2
-    for x, (y0, y1) in zip(BAR_X, BARS):
-        bx = cx + (x - 12) * unit
-        half = ((y1 - y0) / 2 + 1.1) * unit  # round caps add a little length
-        mid = cy + ((y0 + y1) / 2 - 12) * unit
-        d.rounded_rectangle(
-            [bx - thick / 2, mid - half, bx + thick / 2, mid + half],
-            radius=thick / 2,
-            fill=INK + (255,),
+    # the mark
+    glyph = Image.new("L", (s, s), 0)
+    gd = ImageDraw.Draw(glyph)
+    for x0, y0, x1, y1 in shapes(small=size < 64):
+        gd.rounded_rectangle(
+            [x0 * k, y0 * k, x1 * k, y1 * k], radius=min(x1 - x0, y1 - y0) / 2 * k, fill=255
         )
+
+    if size >= 64:
+        # a faint light edge under the mark gives it a little depth without a blurry shadow
+        lift = ImageChops.offset(glyph, 0, round(8 * k))
+        lift = ImageChops.multiply(ImageChops.subtract(lift, glyph), mask)
+        light = Image.new("RGBA", (s, s), (255, 255, 255, 0))
+        light.putalpha(lift.point(lambda v: v * 70 // 255))
+        img = Image.alpha_composite(img, light)
+    img.paste(INK + (255,), (0, 0), glyph)
 
     return img.resize((size, size), Image.LANCZOS)
 
@@ -99,22 +132,18 @@ def write_ico(path: Path, sizes: list[int]) -> None:
     path.write_bytes(head + entries + data)
 
 
-def svg() -> str:
-    unit = 600 / 22.0
-    bars = []
-    for x, (y0, y1) in zip(BAR_X, BARS):
-        bx = 512 + (x - 12) * unit
-        half = ((y1 - y0) / 2 + 1.1) * unit
-        mid = 512 + ((y0 + y1) / 2 - 12) * unit
-        bars.append(
-            f'<line x1="{bx:.1f}" y1="{mid - half + 1.35 * unit:.1f}" x2="{bx:.1f}" y2="{mid + half - 1.35 * unit:.1f}"/>'
-        )
+def svg(small: bool) -> str:
+    rects = "".join(
+        f'<rect x="{x0:.0f}" y="{y0:.0f}" width="{x1 - x0:.0f}" height="{y1 - y0:.0f}" rx="{min(x1 - x0, y1 - y0) / 2:.0f}"/>'
+        for x0, y0, x1, y1 in shapes(small)
+    )
     return (
         '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">'
         '<defs><linearGradient id="g" x1="0" y1="0" x2="0" y2="1">'
-        '<stop offset="0" stop-color="#A0C4FC"/><stop offset="1" stop-color="#6894E8"/></linearGradient></defs>'
-        '<rect x="31" y="31" width="962" height="962" rx="230" fill="url(#g)"/>'
-        f'<g stroke="#15171C" stroke-width="{2.7 * unit:.1f}" stroke-linecap="round">{"".join(bars)}</g></svg>\n'
+        f'<stop offset="0" stop-color="#{TOP[0]:02X}{TOP[1]:02X}{TOP[2]:02X}"/>'
+        f'<stop offset="1" stop-color="#{BOTTOM[0]:02X}{BOTTOM[1]:02X}{BOTTOM[2]:02X}"/></linearGradient></defs>'
+        f'<rect x="{MARGIN}" y="{MARGIN}" width="{1024 - 2 * MARGIN}" height="{1024 - 2 * MARGIN}" rx="{RADIUS}" fill="url(#g)"/>'
+        f'<g fill="{INK_HEX}">{rects}</g></svg>\n'
     )
 
 
@@ -123,7 +152,8 @@ def main() -> None:
     (OUT / "vipr-1024.png").write_bytes(png_bytes(draw(1024)))
     (OUT / "vipr-256.png").write_bytes(png_bytes(draw(256)))
     write_ico(OUT / "vipr.ico", [16, 24, 32, 48, 64, 128, 256])
-    (OUT / "vipr.svg").write_text(svg(), encoding="utf-8")
+    (OUT / "vipr.svg").write_text(svg(small=False), encoding="utf-8")
+    (OUT / "vipr-small.svg").write_text(svg(small=True), encoding="utf-8")
     for f in sorted(OUT.iterdir()):
         print(f"{f.name:16} {f.stat().st_size / 1024:7.1f} KB")
 

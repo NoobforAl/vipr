@@ -231,7 +231,7 @@ fn corner_radius() -> f32 {
 }
 
 /// The app icon for the title strip (vector, so it stays sharp on any screen).
-const APP_ICON_SVG: &[u8] = include_bytes!("../../../assets/icon/vipr.svg");
+const APP_ICON_SVG: &[u8] = include_bytes!("../../../assets/icon/vipr-small.svg");
 
 /// The ViPr icon (assets/icon/vipr-256.png) as the window / taskbar icon.
 fn window_icon() -> Option<window::Icon> {
