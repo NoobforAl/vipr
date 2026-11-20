@@ -572,6 +572,7 @@ fn call_worker(
         .get("event")
         .and_then(Value::as_str)
     {
+        Some("fallback") => emit(RunEvent::Detail(pipeline::fallback_note(v))),
         Some("model_loaded") => emit(RunEvent::Detail(tr!("Working through the lines").into())),
         Some("progress") => emit(RunEvent::Progress(pipeline::pct_of(v))),
         _ => {}

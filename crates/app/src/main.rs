@@ -17,7 +17,7 @@ mod work;
 // The folders only organise the files; every module is still reached as `crate::<module>`.
 use ui::{fade, i18n, icons, kbutton, progress, theme};
 use views::{cloud_ui, export_ui, import_ui, marks_ui, profiles_ui, review_ui, workspace_ui};
-use work::{export, jobs, pipeline, saver, secret, worker_exit};
+use work::{export, jobs, pipeline, saver, secret};
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -1342,6 +1342,9 @@ impl App {
             }
             Message::Detected(d) => {
                 self.detection = d;
+                if let Some(det) = &self.detection {
+                    work::backends::set_preferred(det.recommended);
+                }
                 if let (Some(det), Ok(reg)) = (&self.detection, &self.registry) {
                     for role in ROLES {
                         if !self.selection.contains_key(&role)

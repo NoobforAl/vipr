@@ -97,7 +97,7 @@ fn detail(code: Option<i32>, signal: Option<i32>) -> String {
 }
 
 /// The last part of the log, enough to hold what a worker printed before it went down.
-fn read_tail(path: &Path) -> String {
+pub(crate) fn read_tail(path: &Path) -> String {
     const TAIL: u64 = 64 * 1024;
     let Ok(mut file) = std::fs::File::open(path) else {
         return String::new();
@@ -227,8 +227,17 @@ impl Ended<'_> {
     }
 }
 
-/// The message for a worker (`name` is its file name without `.exe`) that ended with `status` and no result.
-pub(crate) fn explain(name: &str, exe: &Path, status: ExitStatus, log: &Path) -> String {
+/// Why a worker ended, in full for the user and in brief for a note about switching to another build.
+pub(crate) struct Diagnosis {
+    /// What stopped, what to do, and the details for a report.
+    pub message: String,
+    pub cause: Cause,
+    /// "cublas64_13.dll is missing", "it crashed", ...
+    pub brief: String,
+}
+
+/// Looks at how a worker (`name` is its file name without `.exe`) ended with `status` and no result.
+pub(crate) fn diagnose(name: &str, exe: &Path, status: ExitStatus, log: &Path) -> Diagnosis {
     let (code, signal) = (status.code(), signal_of(&status));
     let missing = if classify(code, signal) == Cause::MissingFile {
         dlls::missing(exe)
@@ -242,7 +251,49 @@ pub(crate) fn explain(name: &str, exe: &Path, status: ExitStatus, log: &Path) ->
         missing: &missing,
         log,
     };
-    worker_message(name, &ended)
+    Diagnosis {
+        message: worker_message(name, &ended),
+        cause: ended.cause(),
+        brief: brief(ended.cause(), &missing),
+    }
+}
+
+/// The cause in a few words, to follow "CUDA did not work on this computer (".
+pub(crate) fn brief(cause: Cause, missing: &[String]) -> String {
+    match cause {
+        Cause::MissingFile if !missing.is_empty() => {
+            let list = missing.join(", ");
+            tr!("missing {list}")
+        }
+        Cause::MissingFile => tr!("a file it needs is missing").to_string(),
+        Cause::Crash => tr!("it crashed").to_string(),
+        Cause::OutOfMemory => tr!("it ran out of memory").to_string(),
+        Cause::Unsupported => tr!("this computer cannot run it").to_string(),
+        Cause::Closed | Cause::Unknown => tr!("it stopped unexpectedly").to_string(),
+    }
+}
+
+/// Is another build of the program worth trying after a failure? A process that died by itself (a crash, a missing
+/// library, no memory) is: another backend may run where this one could not. One closed from outside is not, and
+/// neither is a clean error report about the work itself (a file that cannot be read fails the same on every
+/// backend), unless the report or the log points at the graphics card or the model.
+pub(crate) fn worth_retrying(cause: Option<Cause>, error: Option<&str>, log: &str) -> bool {
+    if let Some(error) = error {
+        let text = format!("{error}\n{log}").to_lowercase();
+        return mentions_memory(&text)
+            || [
+                "cuda",
+                "cublas",
+                "vulkan",
+                "gpu",
+                "loading model",
+                "load model",
+                "failed to load",
+            ]
+            .iter()
+            .any(|w| text.contains(w));
+    }
+    !matches!(cause, Some(Cause::Closed))
 }
 
 fn worker_message(name: &str, ended: &Ended) -> String {
@@ -539,14 +590,74 @@ mod tests {
     fn a_real_windows_status_is_explained() {
         use std::os::windows::process::ExitStatusExt;
         let status = ExitStatus::from_raw(0xC000_0005);
-        let text = explain(
+        let found = diagnose(
             "asr-worker",
             Path::new("asr-worker.exe"),
             status,
             Path::new("missing.log"),
         );
-        println!("{text}");
+        assert_eq!(found.cause, Cause::Crash);
+        assert_eq!(found.brief, "it crashed");
+        let text = found.message;
         assert!(text.starts_with("Speech recognition stopped unexpectedly."));
         assert!(text.contains("exit code 0xC0000005"));
+    }
+
+    #[test]
+    fn a_crash_or_a_missing_library_is_worth_another_backend_but_being_closed_is_not() {
+        for c in [
+            Cause::Crash,
+            Cause::MissingFile,
+            Cause::OutOfMemory,
+            Cause::Unsupported,
+            Cause::Unknown,
+        ] {
+            assert!(worth_retrying(Some(c), None, ""), "{c:?}");
+        }
+        assert!(!worth_retrying(Some(Cause::Closed), None, ""));
+    }
+
+    #[test]
+    fn a_clean_error_is_worth_another_backend_only_when_it_points_at_the_card_or_the_model() {
+        assert!(!worth_retrying(
+            None,
+            Some("decoding audio: no audio track"),
+            ""
+        ));
+        assert!(!worth_retrying(
+            None,
+            Some("cannot write the output"),
+            "all fine"
+        ));
+        assert!(worth_retrying(None, Some("CUDA error: invalid device"), ""));
+        assert!(worth_retrying(
+            None,
+            Some("loading model m.bin: failed"),
+            ""
+        ));
+        assert!(worth_retrying(
+            None,
+            Some("whisper failed"),
+            "ggml: out of memory"
+        ));
+        assert!(worth_retrying(
+            None,
+            Some("x"),
+            "ggml_vulkan: Failed to ..."
+        ));
+    }
+
+    #[test]
+    fn the_brief_names_the_missing_files_or_the_cause() {
+        let files = [
+            "cublas64_13.dll".to_string(),
+            "cublasLt64_13.dll".to_string(),
+        ];
+        assert_eq!(
+            brief(Cause::MissingFile, &files),
+            "missing cublas64_13.dll, cublasLt64_13.dll"
+        );
+        assert_eq!(brief(Cause::Crash, &[]), "it crashed");
+        assert_eq!(brief(Cause::OutOfMemory, &[]), "it ran out of memory");
     }
 }

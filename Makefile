@@ -4,18 +4,16 @@
 # Needs: cargo, uv (for ruff and taplo). `make workers` / `make package` also need MSVC, CMake and,
 # for BACKEND=cuda, the CUDA toolkit (run `make setup` once for libclang).
 
-# GPU backend for the worker builds: cuda | vulkan | cpu
+# GPU backend for the worker builds: cuda | vulkan | cpu (`make package` also takes all)
 BACKEND ?= cuda
 
 PY_DIRS := scripts validation
 TOML_FILES := Cargo.toml .cargo/config.toml scripts/pyproject.toml $(wildcard crates/*/Cargo.toml)
 RUFF := uvx ruff
 TAPLO := uvx taplo
-# cpu is the workers' default build, so it has no feature flag.
-WORKER_FEATURES := $(if $(filter cpu,$(BACKEND)),,--features $(BACKEND))
 
 .DEFAULT_GOAL := help
-.PHONY: help dev run build workers package setup fix lint test bench check models gpu clean
+.PHONY: help dev run build workers workers-all package setup fix lint test bench check models gpu clean
 
 define HELP_TEXT
 ViPr commands
@@ -33,8 +31,9 @@ Code quality
 
 Build
   make build     Build the app and the CLI tools (debug)
-  make workers   Build the release workers that transcribing needs (BACKEND=$(BACKEND))
-  make package   Assemble dist/<backend>/, replacing it (BACKEND=$(BACKEND))
+  make workers   Build the release workers that transcribing needs, for one backend (BACKEND=$(BACKEND))
+  make workers-all  Build them for CUDA, Vulkan and CPU: the app falls back from one to the next
+  make package   Assemble dist/<backend>/ with that backend's workers and the CPU ones (BACKEND=$(BACKEND) or all)
   make setup     One-time setup: download libclang 18 for the worker builds
   make clean     Delete target/ (the next worker build takes minutes)
 
@@ -43,6 +42,8 @@ Tools
   make gpu       Show the detected GPU
 
 Choose a backend with BACKEND=cuda|vulkan|cpu, for example: make workers BACKEND=vulkan
+The app runs the best build for the computer and, if it cannot run, falls back: CUDA, then Vulkan, then CPU.
+Build the CPU one at least (make workers BACKEND=cpu): it is the one that always runs.
 endef
 
 # `cd .` does nothing; it stops make adding "Nothing to be done for 'help'".
@@ -94,9 +95,16 @@ check: lint test
 build:
 	cargo build
 
+# Each backend is staged in target/release/workers/<backend>/, where the app looks first.
 workers:
 	cargo build --release -p diar-worker
-	cargo build --release -p asr-worker -p llm-worker $(WORKER_FEATURES)
+	powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-workers.ps1 -Backend $(BACKEND)
+
+workers-all:
+	cargo build --release -p diar-worker
+	powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-workers.ps1 -Backend cuda
+	powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-workers.ps1 -Backend vulkan
+	powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-workers.ps1 -Backend cpu
 
 package:
 	powershell -NoProfile -ExecutionPolicy Bypass -File scripts/build-release.ps1 -Backend $(BACKEND)

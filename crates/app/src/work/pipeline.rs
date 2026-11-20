@@ -16,6 +16,8 @@ use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, mpsc};
 
+use super::backends::{self, Candidate};
+use super::worker_exit;
 use crate::export::{Encoder, ExportOptions, SubtitleFormat};
 use crate::i18n::{tr, trn};
 use engine::cuts::Cut;
@@ -104,27 +106,10 @@ pub enum Event {
     Failed(String),
 }
 
-/// Look for a worker executable next to the app, in `workers/`, or in a build folder (development).
+/// The worker `name` to start first: next to the app, in `workers/<backend>/`, or in a build folder (development).
+/// [`run_worker`] tries the other builds of it when this one cannot run (see [`backends`]).
 pub fn find_worker(name: &str) -> Option<PathBuf> {
-    let file = if cfg!(windows) {
-        format!("{name}.exe")
-    } else {
-        name.to_string()
-    };
-    let exe = std::env::current_exe().ok()?;
-    for dir in exe.parent()?.ancestors() {
-        for rel in ["", "workers", "release", "target/release"] {
-            let p = if rel.is_empty() {
-                dir.join(&file)
-            } else {
-                dir.join(rel).join(&file)
-            };
-            if p.is_file() {
-                return Some(p);
-            }
-        }
-    }
-    None
+    backends::candidates(name).into_iter().next().map(|c| c.exe)
 }
 
 /// `glossary.txt` next to `models.json` (the project folder), else in the config folder.
@@ -218,6 +203,10 @@ pub(crate) fn run_worker(
 }
 
 /// [`run_worker`] with extra environment variables, for what must not go on a command line (a key).
+///
+/// Starts `exe`. When it cannot run (a library is missing, the driver is too old, the card is out of memory) the other
+/// builds of the same worker take over one after the other, the CPU build last, and `on_event` gets a
+/// `{"event":"fallback","message":..}` each time so the user is told. A build that failed is tried last from then on.
 pub(crate) fn run_worker_with_env(
     exe: &Path,
     args: &[String],
@@ -225,6 +214,93 @@ pub(crate) fn run_worker_with_env(
     log: &Path,
     on_event: &mut dyn FnMut(&Value),
 ) -> Result<Value, String> {
+    run_chain(&backends::chain_from(exe), args, env, log, on_event)
+}
+
+fn run_chain(
+    chain: &[Candidate],
+    args: &[String],
+    env: &[(&str, String)],
+    log: &Path,
+    on_event: &mut dyn FnMut(&Value),
+) -> Result<Value, String> {
+    let mut args = args.to_vec();
+    let mut failed: Vec<&Path> = Vec::new();
+    for (i, build) in chain.iter().enumerate() {
+        match run_once(&build.exe, &args, env, log, on_event) {
+            Ok(done) => {
+                // the earlier failures belong to those builds, not to the job: remember them for the next one
+                for exe in failed {
+                    backends::mark_failed(exe);
+                }
+                backends::mark_worked(&build.exe);
+                return Ok(done);
+            }
+            Err(f) => {
+                let next = chain
+                    .get(i + 1)
+                    .filter(|_| f.retry && !CANCELLED.load(Ordering::SeqCst));
+                let Some(next) = next else {
+                    return Err(f.message);
+                };
+                failed.push(&build.exe);
+                keep_saved_audio(&mut args);
+                let (from, to, reason) = (build.label(), next.label(), f.brief);
+                on_event(&json!({
+                    "event": "fallback",
+                    "message": tr!("{from} did not work on this computer ({reason}). Trying {to} instead."),
+                }));
+            }
+        }
+    }
+    Err(tr!("no worker program was found to run").to_string())
+}
+
+/// A second run must not write over the audio the first one saved: speaker detection may be reading it by now.
+fn keep_saved_audio(args: &mut Vec<String>) {
+    if let Some(i) = args.iter().position(|a| a == "--save-audio")
+        && args.get(i + 1).is_some_and(|p| Path::new(p).is_file())
+    {
+        args.drain(i..=i + 1);
+    }
+}
+
+/// A run that ended without a result.
+struct Failure {
+    message: String,
+    /// Another build of the program may do better.
+    retry: bool,
+    /// In a few words, for the note about switching builds.
+    brief: String,
+}
+
+impl Failure {
+    /// A failure another build cannot help with.
+    fn stop(message: String) -> Self {
+        Self {
+            brief: message.clone(),
+            message,
+            retry: false,
+        }
+    }
+}
+
+/// The first line of a worker's own error report, cut to fit in a sentence.
+fn clip(text: &str) -> String {
+    let line = text.lines().next().unwrap_or("").trim();
+    match line.char_indices().nth(100) {
+        Some((cut, _)) => format!("{}...", &line[..cut]),
+        None => line.to_string(),
+    }
+}
+
+fn run_once(
+    exe: &Path,
+    args: &[String],
+    env: &[(&str, String)],
+    log: &Path,
+    on_event: &mut dyn FnMut(&Value),
+) -> Result<Value, Failure> {
     let name = exe
         .file_stem()
         .map(|s| s.to_string_lossy().into_owned())
@@ -248,19 +324,26 @@ pub(crate) fn run_worker_with_env(
         cmd.creation_flags(0x0800_0000); // no console window
     }
     if CANCELLED.load(Ordering::SeqCst) {
-        return Err("Cancelled".into());
+        return Err(Failure::stop("Cancelled".into()));
     }
-    let mut child = cmd.spawn().map_err(|e| match e.kind() {
-        std::io::ErrorKind::NotFound => tr!(
-            "ViPr cannot find {name}. It belongs in the same folder as the app: reinstall ViPr to put it back."
-        ),
-        std::io::ErrorKind::PermissionDenied => tr!(
-            "Windows or your antivirus did not let {name} start. Allow ViPr's folder in your antivirus and try again."
-        ),
-        _ => tr!("could not start {name}: {e}"),
+    let mut child = cmd.spawn().map_err(|e| Failure {
+        message: match e.kind() {
+            std::io::ErrorKind::NotFound => tr!(
+                "ViPr cannot find {name}. It belongs in the same folder as the app: reinstall ViPr to put it back."
+            ),
+            std::io::ErrorKind::PermissionDenied => tr!(
+                "Windows or your antivirus did not let {name} start. Allow ViPr's folder in your antivirus and try again."
+            ),
+            _ => tr!("could not start {name}: {e}"),
+        },
+        retry: true,
+        brief: tr!("it could not start").to_string(),
     })?;
     let tracked = Tracked::new(child.id());
-    let stdout = child.stdout.take().ok_or(tr!("no worker output"))?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| Failure::stop(tr!("no worker output").to_string()))?;
 
     let mut done: Option<Value> = None;
     let mut error: Option<String> = None;
@@ -282,18 +365,28 @@ pub(crate) fn run_worker_with_env(
         }
         on_event(&v);
     }
-    let status = child.wait().map_err(|e| e.to_string())?;
+    let status = child.wait().map_err(|e| Failure::stop(e.to_string()))?;
     drop(tracked);
     if CANCELLED.load(Ordering::SeqCst) {
-        return Err("Cancelled".into());
+        return Err(Failure::stop("Cancelled".into()));
     }
     if let Some(e) = error {
-        return Err(e);
+        let retry = worker_exit::worth_retrying(None, Some(&e), &worker_exit::read_tail(log));
+        return Err(Failure {
+            brief: clip(&e),
+            message: e,
+            retry,
+        });
     }
     if !status.success() {
-        return Err(crate::worker_exit::explain(&name, exe, status, log));
+        let found = worker_exit::diagnose(&name, exe, status, log);
+        return Err(Failure {
+            retry: worker_exit::worth_retrying(Some(found.cause), None, ""),
+            brief: found.brief,
+            message: found.message,
+        });
     }
-    done.ok_or_else(|| tr!("{name} finished without a result"))
+    done.ok_or_else(|| Failure::stop(tr!("{name} finished without a result")))
 }
 
 /// Which model an AI job runs on.
@@ -397,6 +490,14 @@ fn friendly_error(file: &str, raw: &str) -> String {
     } else {
         raw.to_string()
     }
+}
+
+/// The sentence of a `fallback` event: which build gave up, why, and which one is next.
+pub(crate) fn fallback_note(v: &Value) -> String {
+    v.get("message")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string()
 }
 
 pub(crate) fn pct_of(v: &Value) -> f32 {
@@ -656,6 +757,7 @@ pub fn run(input: &JobInput, emit: &mut dyn FnMut(Event)) -> Result<(), String> 
                     )));
                     start_diar(&mut diar_run);
                 }
+                Some("fallback") => emit(Event::Note(fallback_note(v))),
                 Some("model_loaded") => emit(Event::Detail(
                     tr!("Looking for the parts with speech").into(),
                 )),
@@ -790,6 +892,7 @@ pub fn run(input: &JobInput, emit: &mut dyn FnMut(Event)) -> Result<(), String> 
             }
             run_worker_with_env(exe, &args, &env, &dir.join("llm-worker.log"), &mut |v| {
                 match v.get("event").and_then(Value::as_str) {
+                    Some("fallback") => emit(Event::Note(fallback_note(v))),
                     // said as soon as the model is ready: the first progress comes only after a whole batch of lines
                     Some("model_loaded") => emit(Event::Detail(
                         tr!("Fixing misheard words and punctuation, a few lines at a time").into(),
@@ -1094,7 +1197,7 @@ fn run_ffmpeg(
             tr!("this recording has no picture or no sound for this kind of export.").into(),
         );
     }
-    Err(crate::worker_exit::explain_ffmpeg(ffmpeg, status, log))
+    Err(worker_exit::explain_ffmpeg(ffmpeg, status, log))
 }
 
 /// ViPr's own subtitles as a worker or compare takes them. Ids are the position in `build_cues`, plus one.
@@ -1605,5 +1708,217 @@ mod tests {
             elapsed_seconds: 0.0,
             segments: Vec::new(),
         }
+    }
+
+    /// A stand-in worker: a script that prints `lines` and ends with `code`. On Windows only.
+    #[cfg(windows)]
+    fn fake_worker(dir: &Path, file: &str, lines: &[&str], code: u32) -> PathBuf {
+        let path = dir.join(file);
+        let mut text = String::from("@echo off\r\n");
+        for l in lines {
+            text.push_str(&format!("echo {l}\r\n"));
+        }
+        // leaves a trace, so a test can tell whether it ran
+        text.push_str(&format!(
+            "echo ran> \"{}.ran\"\r\nexit /b {code}\r\n",
+            path.display()
+        ));
+        std::fs::write(&path, text).unwrap();
+        path
+    }
+
+    #[cfg(windows)]
+    fn build(exe: &Path, backend: backends::Backend) -> Candidate {
+        Candidate {
+            exe: exe.to_path_buf(),
+            backend: Some(backend),
+        }
+    }
+
+    #[cfg(windows)]
+    struct Dir(PathBuf);
+
+    #[cfg(windows)]
+    impl Dir {
+        fn new(tag: &str) -> Self {
+            let d = std::env::temp_dir().join(format!("vipr-chain-{tag}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&d);
+            std::fs::create_dir_all(&d).unwrap();
+            Dir(d)
+        }
+        fn ran(&self, file: &str) -> bool {
+            self.0.join(format!("{file}.ran")).exists()
+        }
+    }
+
+    #[cfg(windows)]
+    impl Drop for Dir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    const MISSING_DLL: u32 = 0xC000_0135;
+    const CLOSED: u32 = 0xC000_013A;
+    const DONE: &str = r#"{"event":"done"}"#;
+
+    #[cfg(windows)]
+    #[test]
+    fn a_build_that_cannot_start_hands_over_to_the_next_and_the_user_is_told() {
+        let d = Dir::new("handover");
+        let cuda = fake_worker(&d.0, "cuda.cmd", &[], MISSING_DLL);
+        let vulkan = fake_worker(&d.0, "vulkan.cmd", &[], MISSING_DLL);
+        let cpu = fake_worker(&d.0, "cpu.cmd", &[DONE], 0);
+        let chain = [
+            build(&cuda, backends::Backend::Cuda),
+            build(&vulkan, backends::Backend::Vulkan),
+            build(&cpu, backends::Backend::Cpu),
+        ];
+        let mut notes = Vec::new();
+        let got = run_chain(&chain, &[], &[], &d.0.join("w.log"), &mut |v| {
+            if v["event"] == "fallback" {
+                notes.push(fallback_note(v));
+            }
+        });
+        assert!(got.is_ok(), "{got:?}");
+        assert_eq!(notes.len(), 2);
+        assert!(notes[0].starts_with("CUDA did not work on this computer"));
+        assert!(notes[0].ends_with("Trying Vulkan instead."));
+        assert!(notes[1].starts_with("Vulkan did not work"));
+        assert!(notes[1].ends_with("Trying CPU instead."));
+        assert!(d.ran("cuda.cmd") && d.ran("vulkan.cmd") && d.ran("cpu.cmd"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_first_build_that_works_is_the_last_one_started() {
+        let d = Dir::new("stops");
+        let cuda = fake_worker(&d.0, "cuda.cmd", &[DONE], 0);
+        let cpu = fake_worker(&d.0, "cpu.cmd", &[DONE], 0);
+        let chain = [
+            build(&cuda, backends::Backend::Cuda),
+            build(&cpu, backends::Backend::Cpu),
+        ];
+        assert!(run_chain(&chain, &[], &[], &d.0.join("w.log"), &mut |_| {}).is_ok());
+        assert!(d.ran("cuda.cmd"));
+        assert!(!d.ran("cpu.cmd"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn an_error_about_the_work_itself_is_not_tried_again_on_another_build() {
+        let d = Dir::new("clean");
+        let cuda = fake_worker(
+            &d.0,
+            "cuda.cmd",
+            &[r#"{"event":"error","message":"decoding audio: no audio track"}"#],
+            1,
+        );
+        let cpu = fake_worker(&d.0, "cpu.cmd", &[DONE], 0);
+        let chain = [
+            build(&cuda, backends::Backend::Cuda),
+            build(&cpu, backends::Backend::Cpu),
+        ];
+        let got = run_chain(&chain, &[], &[], &d.0.join("w.log"), &mut |_| {});
+        assert_eq!(got.unwrap_err(), "decoding audio: no audio track");
+        assert!(!d.ran("cpu.cmd"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn an_error_about_the_graphics_card_is_tried_on_the_next_build() {
+        let d = Dir::new("gpu");
+        let cuda = fake_worker(
+            &d.0,
+            "cuda.cmd",
+            &[r#"{"event":"error","message":"CUDA error: out of memory"}"#],
+            1,
+        );
+        let cpu = fake_worker(&d.0, "cpu.cmd", &[DONE], 0);
+        let chain = [
+            build(&cuda, backends::Backend::Cuda),
+            build(&cpu, backends::Backend::Cpu),
+        ];
+        let mut notes = Vec::new();
+        let got = run_chain(&chain, &[], &[], &d.0.join("w.log"), &mut |v| {
+            if v["event"] == "fallback" {
+                notes.push(fallback_note(v));
+            }
+        });
+        assert!(got.is_ok());
+        assert!(notes[0].contains("CUDA error: out of memory"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_worker_closed_from_outside_is_not_tried_again() {
+        let d = Dir::new("closed");
+        let cuda = fake_worker(&d.0, "cuda.cmd", &[], CLOSED);
+        let cpu = fake_worker(&d.0, "cpu.cmd", &[DONE], 0);
+        let chain = [
+            build(&cuda, backends::Backend::Cuda),
+            build(&cpu, backends::Backend::Cpu),
+        ];
+        assert!(run_chain(&chain, &[], &[], &d.0.join("w.log"), &mut |_| {}).is_err());
+        assert!(!d.ran("cpu.cmd"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn when_every_build_fails_the_last_one_is_explained() {
+        let d = Dir::new("all");
+        let cuda = fake_worker(&d.0, "asr-worker.cmd", &[], MISSING_DLL);
+        let cpu = fake_worker(&d.0, "cpu.cmd", &[], 0xC000_0005);
+        let chain = [
+            build(&cuda, backends::Backend::Cuda),
+            build(&cpu, backends::Backend::Cpu),
+        ];
+        let err = run_chain(&chain, &[], &[], &d.0.join("w.log"), &mut |_| {}).unwrap_err();
+        assert!(err.contains("0xC0000005"), "{err}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_build_that_is_not_there_hands_over_too() {
+        let d = Dir::new("absent");
+        let cpu = fake_worker(&d.0, "cpu.cmd", &[DONE], 0);
+        let chain = [
+            build(&d.0.join("gone.exe"), backends::Backend::Cuda),
+            build(&cpu, backends::Backend::Cpu),
+        ];
+        assert!(run_chain(&chain, &[], &[], &d.0.join("w.log"), &mut |_| {}).is_ok());
+    }
+
+    #[test]
+    fn a_retry_does_not_overwrite_the_audio_the_first_run_saved() {
+        let dir = std::env::temp_dir().join(format!("vipr-keep-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let wav = dir.join("a.16k.wav");
+        let args = |p: &Path| -> Vec<String> {
+            [
+                "--audio",
+                "in.mp4",
+                "--save-audio",
+                &p.display().to_string(),
+                "--beam",
+                "1",
+            ]
+            .map(String::from)
+            .to_vec()
+        };
+        // not written yet: the retry may write it
+        let mut a = args(&wav);
+        keep_saved_audio(&mut a);
+        assert!(a.contains(&"--save-audio".to_string()));
+        std::fs::write(&wav, b"x").unwrap();
+        keep_saved_audio(&mut a);
+        assert_eq!(a, ["--audio", "in.mp4", "--beam", "1"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_workers_own_error_is_clipped_to_one_short_line() {
+        assert_eq!(clip("loading model x\nmore"), "loading model x");
+        assert!(clip(&"y".repeat(300)).len() < 110);
     }
 }

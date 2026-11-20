@@ -1,17 +1,21 @@
-# Build everything for one GPU backend and assemble a ready-to-run folder: dist/<backend>/
+# Build everything and assemble a ready-to-run folder: dist/<backend>/
 #
-#   scripts\build-release.ps1 -Backend cuda      # NVIDIA (CUDA 13 toolkit + MSVC needed)
-#   scripts\build-release.ps1 -Backend vulkan    # AMD / Intel / any Vulkan GPU
-#   scripts\build-release.ps1 -Backend cpu       # no GPU
+#   scripts\build-release.ps1 -Backend cuda      # NVIDIA (CUDA 13 toolkit + MSVC needed): CUDA + CPU workers
+#   scripts\build-release.ps1 -Backend vulkan    # AMD / Intel / any Vulkan GPU: Vulkan + CPU workers
+#   scripts\build-release.ps1 -Backend cpu       # no GPU: the CPU workers
+#   scripts\build-release.ps1 -Backend all       # one folder that suits every computer: CUDA, Vulkan and CPU workers
 #   scripts\build-release.ps1 -Backend cuda -SkipBuild   # only (re)assemble from existing builds
 #
 # If Windows refuses to run scripts:  powershell -ExecutionPolicy Bypass -File scripts\build-release.ps1 -Backend cuda
 #
-# The app finds its workers next to itself, so the folder can be moved or zipped as it is.
+# The speech and AI workers are built once per backend and sit in workers\<backend>\ (see build-workers.ps1). The app
+# starts the best one for the computer and falls back to the next when one cannot run, ending on the CPU build, which
+# is why the CPU workers are in every folder. The app finds all of this next to itself, so the folder can be moved or
+# zipped as it is.
 # Models are NOT included (they are downloaded on first start); models.json, prompts/ and
 # glossary.txt are.
 param(
-    [ValidateSet('cuda', 'vulkan', 'cpu')][string]$Backend = 'cuda',
+    [ValidateSet('cuda', 'vulkan', 'cpu', 'all')][string]$Backend = 'cuda',
     [string]$Out = 'dist',
     [switch]$SkipBuild,
     [switch]$Zip,
@@ -23,17 +27,22 @@ $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 Set-Location $root
 
+# the worker builds this folder carries, best first, the CPU one always last
+$builds = switch ($Backend) {
+    'cuda' { @('cuda', 'cpu') }
+    'vulkan' { @('vulkan', 'cpu') }
+    'cpu' { @('cpu') }
+    'all' { @('cuda', 'vulkan', 'cpu') }
+}
+
 if (-not $SkipBuild) {
     if (-not (Test-Path 'tools\libclang18\clang\native\libclang.dll')) { & "$PSScriptRoot\setup-build-tools.ps1" }
-    # Several GPU generations in one build (the dev default in .cargo/config.toml is only sm_86).
-    if ($Backend -eq 'cuda') { $env:CMAKE_CUDA_ARCHITECTURES = '75;80;86;89' }
     # Plain engines: no native-code GPU libraries.
     cargo build --release -p vipr -p engine-cli -p gpu-detect -p diar-worker
     if ($LASTEXITCODE -ne 0) { throw 'build failed (app / cli / diar-worker)' }
-    # whisper.cpp and llama.cpp each bring their own ggml, so they are separate executables.
-    $features = if ($Backend -eq 'cpu') { @() } else { @('--features', $Backend) }
-    cargo build --release -p asr-worker -p llm-worker @features
-    if ($LASTEXITCODE -ne 0) { throw 'build failed (asr-worker / llm-worker)' }
+    foreach ($b in $builds) {
+        & "$PSScriptRoot\build-workers.ps1" -Backend $b -CudaArchitectures '75;80;86;89'
+    }
 }
 
 function Find-Exe([string]$name) {
@@ -47,35 +56,21 @@ if (Test-Path $dest) { Remove-Item $dest -Recurse -Force }
 New-Item -ItemType Directory -Force $dest | Out-Null
 
 $missing = @()
-foreach ($name in 'vipr', 'engine-cli', 'detect', 'asr-worker', 'diar-worker', 'llm-worker') {
+foreach ($name in 'vipr', 'engine-cli', 'detect', 'diar-worker') {
     $src = Find-Exe $name
     if ($src) { Copy-Item $src $dest; "  + $name.exe" } else { $missing += $name }
+}
+foreach ($b in $builds) {
+    $src = Join-Path $root "target\release\workers\$b"
+    if (Test-Path $src) {
+        New-Item -ItemType Directory -Force (Join-Path $dest 'workers') | Out-Null
+        Copy-Item $src (Join-Path $dest 'workers') -Recurse
+        "  + workers\$b"
+    } else { $missing += "workers\$b (run scripts\build-workers.ps1 -Backend $b)" }
 }
 if ($FfmpegPath) {
     if (-not (Test-Path $FfmpegPath)) { throw "ffmpeg not found: $FfmpegPath" }
     Copy-Item $FfmpegPath (Join-Path $dest (Split-Path $FfmpegPath -Leaf)); '  + ffmpeg (extra formats)'
-}
-if ($Backend -eq 'cuda') {
-    # The CUDA workers load NVIDIA's cuBLAS when they start. A computer without the CUDA Toolkit does not have it,
-    # and the workers then end at once with 0xC0000135, so the libraries ship next to them (NVIDIA lets you
-    # redistribute them). CUDA 13 keeps them in bin\x64, older toolkits in bin.
-    $copied = @()
-    $bins = @()
-    if ($env:CUDA_PATH) { $bins = @((Join-Path $env:CUDA_PATH 'bin\x64'), (Join-Path $env:CUDA_PATH 'bin')) }
-    foreach ($bin in $bins | Where-Object { Test-Path $_ }) {
-        foreach ($pattern in 'cublas64_*.dll', 'cublasLt64_*.dll', 'cudart64_*.dll') {
-            foreach ($dll in Get-ChildItem $bin -Filter $pattern) {
-                if ($copied -notcontains $dll.Name) {
-                    Copy-Item $dll.FullName $dest
-                    $copied += $dll.Name
-                    "  + $($dll.Name)"
-                }
-            }
-        }
-    }
-    if ($copied.Count -eq 0) {
-        Write-Warning 'CUDA libraries (cublas64_*.dll) not found. Set CUDA_PATH to the CUDA 13 toolkit and run again, or the workers will not start on a computer without the toolkit.'
-    }
 }
 Copy-Item (Join-Path $root 'models.json') $dest
 Copy-Item (Join-Path $root 'prompts') (Join-Path $dest 'prompts') -Recurse
@@ -90,4 +85,3 @@ if ($Zip) {
     Compress-Archive -Path "$dest\*" -DestinationPath $zipPath
     "Zip: $zipPath"
 }
-
