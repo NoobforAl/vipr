@@ -3296,7 +3296,7 @@ impl App {
 
         let elapsed = j.started.map(|s| s.elapsed().as_secs()).unwrap_or(0);
         let eta = (j.progress > 0.04 && j.progress < 1.0)
-            .then(|| (elapsed as f32 * (1.0 - j.progress) / j.progress) as u64);
+            .then_some((elapsed as f32 * (1.0 - j.progress) / j.progress) as u64);
         let mut meta = tr!("{0} elapsed", mmss(elapsed));
         if let Some(e) = eta {
             meta.push_str(&format!("  -  {}", time_left(e)));

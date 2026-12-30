@@ -33,12 +33,16 @@ MARGIN = 31
 RADIUS = 230
 
 
-def pill_v(cx: float, h: float, t: float, cy: float = 512) -> tuple[float, float, float, float]:
+def pill_v(
+    cx: float, h: float, t: float, cy: float = 512
+) -> tuple[float, float, float, float]:
     """Vertical pill centred on (cx, cy): total height h, thickness t."""
     return (cx - t / 2, cy - h / 2, cx + t / 2, cy + h / 2)
 
 
-def pill_h(x0: float, x1: float, cy: float, t: float) -> tuple[float, float, float, float]:
+def pill_h(
+    x0: float, x1: float, cy: float, t: float
+) -> tuple[float, float, float, float]:
     """Horizontal pill from x0 to x1 (outer edges) at height cy."""
     return (x0, cy - t / 2, x1, cy + t / 2)
 
@@ -62,9 +66,7 @@ def shapes(small: bool) -> list[tuple[float, float, float, float]]:
         ]
     # fill more of the tile (the artwork above is drawn around the centre of the 1024 grid)
     grow = 1.0 if small else 1.2
-    return [
-        tuple(512 + (v - 512) * grow for v in shape) for shape in bars + lines
-    ]
+    return [tuple(512 + (v - 512) * grow for v in shape) for shape in bars + lines]
 
 
 def lerp(a: int, b: int, t: float) -> int:
@@ -87,7 +89,9 @@ def draw(size: int) -> Image.Image:
     grad = column.resize((s, s))
     mask = Image.new("L", (s, s), 0)
     ImageDraw.Draw(mask).rounded_rectangle(
-        [MARGIN * k, MARGIN * k, s - MARGIN * k, s - MARGIN * k], radius=RADIUS * k, fill=255
+        [MARGIN * k, MARGIN * k, s - MARGIN * k, s - MARGIN * k],
+        radius=RADIUS * k,
+        fill=255,
     )
     img.paste(grad, (0, 0), mask)
 
@@ -96,7 +100,9 @@ def draw(size: int) -> Image.Image:
     gd = ImageDraw.Draw(glyph)
     for x0, y0, x1, y1 in shapes(small=size < 64):
         gd.rounded_rectangle(
-            [x0 * k, y0 * k, x1 * k, y1 * k], radius=min(x1 - x0, y1 - y0) / 2 * k, fill=255
+            [x0 * k, y0 * k, x1 * k, y1 * k],
+            radius=min(x1 - x0, y1 - y0) / 2 * k,
+            fill=255,
         )
 
     if size >= 64:

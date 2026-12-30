@@ -27,13 +27,13 @@ jobs:
     name: Format (Rust, Python, TOML)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt
 
-      - uses: astral-sh/setup-uv@v6
+      - uses: astral-sh/setup-uv@v10
 
       - name: rustfmt
         run: cargo fmt --all -- --check
@@ -52,13 +52,13 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 90
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
 
-      - uses: astral-sh/setup-uv@v6
+      - uses: astral-sh/setup-uv@v10
 
       # whisper-rs / llama-cpp-2 need libclang 18 for bindgen; .cargo/config.toml points at this copy
       - name: Build tools (libclang 18)
