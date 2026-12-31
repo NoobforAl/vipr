@@ -160,8 +160,13 @@ fn speaker_for(turns: &[SpeakerTurn], s: f64, e: f64) -> usize {
 
 /// Diarization boundaries are a little jittery: a turn often starts or ends a word or two too early or late,
 /// which splits one sentence between two speakers ("Yeah, I" | "mean, how does it work?"). When the speaker
-/// changes in the middle of a sentence, give the whole sentence to the speaker who talks most of it.
-fn smooth_speakers(words: &mut [(Word, usize)]) {
+/// changes in the middle of a sentence, give the whole sentence to the speaker who talks most of it. Words that no
+/// turn covers were only given the nearest one, so they have no say unless none of the sentence is covered.
+fn smooth_speakers(words: &mut [(Word, usize)], turns: &[SpeakerTurn]) {
+    let covered = |w: &Word| {
+        let next = turns.partition_point(|t| t.end <= w.start);
+        turns.get(next).is_some_and(|t| t.start < w.end)
+    };
     let n = words.len();
     let mut i = 1;
     while i < n {
@@ -179,7 +184,11 @@ fn smooth_speakers(words: &mut [(Word, usize)]) {
             }
             if e - s < 50 {
                 let mut by_speaker: Vec<(usize, f64)> = Vec::new();
-                for (w, sp) in &words[s..=e] {
+                let any_covered = words[s..=e].iter().any(|(w, _)| covered(w));
+                for (w, sp) in words[s..=e]
+                    .iter()
+                    .filter(|(w, _)| !any_covered || covered(w))
+                {
                     let d = (w.end - w.start).max(0.02);
                     match by_speaker.iter_mut().find(|(x, _)| x == sp) {
                         Some(slot) => slot.1 += d,
@@ -253,7 +262,7 @@ impl Transcript {
             }
         }
 
-        smooth_speakers(&mut flat);
+        smooth_speakers(&mut flat, &turns);
 
         let mut utterances: Vec<Utterance> = Vec::new();
         let mut cur: Vec<Word> = Vec::new();
@@ -529,6 +538,39 @@ mod tests {
                 (1, "It does.")
             ]
         );
+    }
+
+    /// The speaker separation missed the start of the second speaker's turn: the words it heard nothing for
+    /// must not outvote the one it did.
+    #[test]
+    fn a_sentence_follows_the_words_a_turn_covers() {
+        let a = asr(&[
+            ("right", 18.34, 18.5),
+            ("place.", 18.5, 19.0),
+            ("That", 19.15, 19.42),
+            ("is", 19.42, 19.62),
+            ("great", 19.62, 19.7),
+            ("news.", 20.58, 20.83),
+        ]);
+        let turns = [
+            SpeakerTurn {
+                start: 14.91,
+                end: 19.03,
+                speaker: 1,
+            },
+            SpeakerTurn {
+                start: 20.74,
+                end: 21.85,
+                speaker: 0,
+            },
+        ];
+        let t = Transcript::build("a.mp4", &a, Some(&turns), &[]);
+        let texts: Vec<(usize, &str)> = t
+            .utterances
+            .iter()
+            .map(|u| (u.speaker, u.text.as_str()))
+            .collect();
+        assert_eq!(texts, vec![(1, "right place."), (0, "That is great news.")]);
     }
 
     #[test]
