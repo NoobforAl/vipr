@@ -124,6 +124,8 @@ struct Change<'a> {
     retime: Option<&'a dyn Fn(ffi::AVMediaType, f64) -> f64>,
     /// Retime only when a packet is shown, leaving the decoding order as it was.
     shown_only: bool,
+    /// Seconds a video packet at this time is to last.
+    lasting: Option<&'a dyn Fn(f64) -> Option<f64>>,
 }
 
 /// Copy a file's packets into a new one, changing what describes it.
@@ -217,6 +219,12 @@ fn remux(from: &Path, to: &Path, format: &str, change: Change) {
             if !change.shown_only {
                 packet.dts += add;
             }
+        }
+        if let Some(lasting) = change.lasting
+            && input.kind(index) == ffi::AVMediaType::AVMEDIA_TYPE_VIDEO
+            && let Some(seconds) = lasting(ff::seconds(packet.dts, time_base))
+        {
+            packet.duration = ff::rescale((seconds * 1e6) as i64, ff::MICROS, time_base);
         }
         muxer.write(&mut packet, index, time_base).unwrap();
     }
@@ -1158,7 +1166,6 @@ fn burned_in_subtitles_change_the_picture_at_their_time() {
         ass("HELLO", "0:00:01.00", "0:00:02.00"),
     )
     .unwrap();
-    let back = std::env::current_dir().unwrap();
     for (name, filters) in [
         (
             "whole.mp4",
@@ -1189,6 +1196,7 @@ fn burned_in_subtitles_change_the_picture_at_their_time() {
         let file = dir.path("job.json");
         std::fs::write(&file, serde_json::to_vec(&job).unwrap()).unwrap();
         let changing = FOLDER_CHANGE.lock().unwrap();
+        let back = std::env::current_dir().unwrap();
         std::env::set_current_dir(&dir.0).unwrap();
         let code = run_job_file(&file);
         std::env::set_current_dir(&back).unwrap();
@@ -2103,4 +2111,117 @@ fn a_still_from_past_the_first_hour_is_found() {
     std::fs::write(&subs, ass("LATE", "1:06:00.00", "1:08:00.00")).unwrap();
     let still = Picture::from_png(&preview_frame(&long, 4_000.0, &subs, 320).unwrap());
     assert!(still.bright() > 500, "{}", still.bright());
+}
+
+// ------------------------------------------------------------------------- pictures held still
+
+/// A variable-rate recording of slides: a second of movement, its last picture held until `hold` seconds, and
+/// then one more picture held as long again, to the end. `sound` is how long the sound goes on.
+fn slides(dir: &Folder, name: &str, hold: f64, sound: Option<f64>) -> PathBuf {
+    let plain = dir.path(&format!("plain {name}"));
+    let mut graph = "color=c=black:size=320x180:rate=30,trim=end_frame=31[v]".to_string();
+    if let Some(seconds) = sound {
+        graph += &format!(";sine=sample_rate=8000:duration={seconds}[a]");
+    }
+    let video = x264().option("bf", 0);
+    generate(&plain, "mp4", Some(video), aac(), &graph);
+    let last = |at: f64| at > 0.99;
+    let retime = |kind, at| {
+        if kind == PICTURE && last(at) {
+            hold - 1.0
+        } else {
+            0.0
+        }
+    };
+    let lasting = |at| last(at).then_some(hold);
+    let change = Change {
+        retime: Some(&retime),
+        lasting: Some(&lasting),
+        ..Change::default()
+    };
+    let out = dir.path(name);
+    remux(&plain, &out, "mp4", change);
+    out
+}
+
+fn burn_words(dir: &Folder, source: &Path, name: &str) -> PathBuf {
+    let out = dir.path(name);
+    let filters = Filters::Direct {
+        video: Some("subtitles=words.ass".into()),
+        audio: AudioTracks::All,
+    };
+    let changing = FOLDER_CHANGE.lock().unwrap();
+    let back = std::env::current_dir().unwrap();
+    std::env::set_current_dir(&dir.0).unwrap();
+    convert(source, &out, "mp4", Some(X264), filters);
+    std::env::set_current_dir(back).unwrap();
+    drop(changing);
+    out
+}
+
+/// Words during the first held picture, and during the last seconds of the last.
+fn late_words(dir: &Folder) -> PathBuf {
+    let path = dir.path("words.ass");
+    let text = ass("MIDDLE", "0:02:30.00", "0:04:10.00")
+        + "Dialogue: 0,0:09:40.00,0:10:00.00,Default,,0,0,0,,END\n";
+    std::fs::write(&path, text).unwrap();
+    path
+}
+
+fn lit(path: &Path, at: f64) -> bool {
+    let picture = first_frame(path, at, format(320, 180));
+    picture[..320 * 180].iter().filter(|&&v| v > 180).count() > 200
+}
+
+#[test]
+fn a_picture_held_over_sound_is_kept_to_the_end() {
+    let dir = Folder::new("slides");
+    let source = slides(&dir, "slides.mp4", 300.0, Some(600.0));
+    let words = late_words(&dir);
+    near(sound_length(&source), 600.0, 1.0);
+
+    // a still from inside each held picture has the words of its own time
+    for (at, shown) in [(100.0, false), (200.0, true), (590.0, true)] {
+        let still = preview_frame(&source, at, &words, 320).unwrap();
+        let bright = Picture::from_png(&still).bright();
+        assert_eq!(bright > 200, shown, "at {at}: {bright}");
+    }
+
+    let out = burn_words(&dir, &source, "burned.mp4");
+    near(duration(&out), 600.0, 1.0);
+    near(sound_length(&out), 600.0, 1.0);
+    for (at, shown) in [(100.0, false), (200.0, true), (400.0, false), (599.0, true)] {
+        assert_eq!(lit(&out, at), shown, "at {at}");
+    }
+}
+
+/// The same lengths with no sound behind them: the gap is kept, being under the limit, but a picture is not
+/// taken at its word for how long it lasts.
+#[test]
+fn a_length_with_no_sound_behind_it_stays_short() {
+    let dir = Folder::new("silent slides");
+    late_words(&dir);
+    for (name, sound) in [("silent.mp4", None), ("short.mp4", Some(2.0))] {
+        let source = slides(&dir, name, 300.0, sound);
+        let out = burn_words(&dir, &source, &format!("burned {name}"));
+        near(duration(&out), 310.0, 1.5);
+        assert!(lit(&out, 200.0), "{name}");
+    }
+}
+
+/// Seeking more than an hour into a held picture still shows that picture, not the one after it.
+#[test]
+fn a_picture_held_for_hours_is_found_by_a_seek() {
+    let dir = Folder::new("hours");
+    let source = slides(&dir, "long.mp4", 3_700.0, Some(3_720.0));
+    let cancel = Cancel::new();
+    let mut opened = Source::open_at(&source, 3_650.0, &cancel, |input| {
+        Ok(vec![input.video_streams()[0]])
+    })
+    .unwrap();
+    let Some(Event::Frame(_, frame)) = opened.next().unwrap() else {
+        panic!("no picture");
+    };
+    let at = ff::seconds(frame.pts, frame.time_base);
+    assert!(at < -3_600.0, "{at}");
 }
