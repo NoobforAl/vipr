@@ -303,7 +303,7 @@ struct Job {
     path: PathBuf,
     size: u64,
     state: JobState,
-    steps: Vec<String>,
+    steps: Vec<(pipeline::Stage, String)>,
     step: usize,
     detail: String,
     step_progress: f32,
@@ -2837,14 +2837,24 @@ impl App {
 
         let open_saved = row![
             text(tr!("Open a saved result:")).size(13).color(t.muted),
-            button(text(tr!("Folder...")).size(13))
-                .padding([6, 12])
-                .style(theme::ghost(t))
-                .on_press(Message::OpenResult { folder: true }),
-            button(text(tr!("File...")).size(13))
-                .padding([6, 12])
-                .style(theme::ghost(t))
-                .on_press(Message::OpenResult { folder: false }),
+            button(icons::labelled(
+                icons::FOLDER_OPEN,
+                tr!("Folder..."),
+                13.0,
+                t.text
+            ))
+            .padding([6, 12])
+            .style(theme::ghost(t))
+            .on_press(Message::OpenResult { folder: true }),
+            button(icons::labelled(
+                icons::FILE_TEXT,
+                tr!("File..."),
+                13.0,
+                t.text
+            ))
+            .padding([6, 12])
+            .style(theme::ghost(t))
+            .on_press(Message::OpenResult { folder: false }),
         ]
         .spacing(6)
         .align_y(Alignment::Center);
@@ -2869,7 +2879,7 @@ impl App {
                         ]
                         .spacing(2)
                         .width(Length::Fill),
-                        button(text(tr!("Open Settings")).size(13)).padding([8, 12]).style(theme::primary(t)).on_press(Message::OpenSettings),
+                        button(icons::labelled(icons::SLIDERS, tr!("Open Settings"), 13.0, t.on_accent)).padding([8, 12]).style(theme::primary(t)).on_press(Message::OpenSettings),
                     ]
                     .spacing(12)
                     .align_y(Alignment::Center),
@@ -3020,17 +3030,18 @@ impl App {
             .unwrap_or_default();
         let meta = format!("{}  -  {}", human(j.size), folder);
 
-        let (label, color) = match j.state {
-            JobState::Waiting => (tr!("Waiting").to_string(), t.muted),
-            JobState::Running => (
-                j.steps
-                    .get(j.step)
-                    .cloned()
-                    .unwrap_or_else(|| tr!("Working").to_string()),
-                t.accent,
-            ),
-            JobState::Done => (tr!("Done").to_string(), t.ok),
-            JobState::Failed => (tr!("Failed").to_string(), t.bad),
+        let (mark, label, color) = match j.state {
+            JobState::Waiting => (icons::CLOCK, tr!("Waiting").to_string(), t.muted),
+            JobState::Running => {
+                let step = j.steps.get(j.step);
+                (
+                    step.map_or(icons::CLOCK, |(stage, _)| stage_icon(*stage)),
+                    step.map_or_else(|| tr!("Working").to_string(), |(_, name)| name.clone()),
+                    t.accent,
+                )
+            }
+            JobState::Done => (icons::CHECK, tr!("Done").to_string(), t.ok),
+            JobState::Failed => (icons::ALERT, tr!("Failed").to_string(), t.bad),
         };
 
         let mut head: Vec<Element<'a, Message>> = vec![
@@ -3065,7 +3076,7 @@ impl App {
             .spacing(2)
             .width(Length::Fill)
             .into(),
-            container(text(label).size(12).color(color))
+            container(icons::labelled(mark, label, 12.0, color))
                 .padding([4, 10])
                 .style(theme::chip(color))
                 .into(),
@@ -3120,10 +3131,15 @@ impl App {
                 }
                 if j.media_missing {
                     body = body.push(
-                        button(text(tr!("Find the recording...")).size(13))
-                            .padding([7, 12])
-                            .style(theme::outline_btn(t))
-                            .on_press(Message::LocateMedia(id)),
+                        button(icons::labelled(
+                            icons::FOLDER_OPEN,
+                            tr!("Find the recording..."),
+                            13.0,
+                            t.text,
+                        ))
+                        .padding([7, 12])
+                        .style(theme::outline_btn(t))
+                        .on_press(Message::LocateMedia(id)),
                     );
                 }
             }
@@ -3317,41 +3333,34 @@ impl App {
         id
     }
 
-    /// Numbered steps, one bar for the whole run, what it is doing, and time / system usage.
+    /// The steps as icons, one bar for the whole run, what it is doing, and time / system usage.
     fn running_panel<'a>(&'a self, j: &'a Job) -> Element<'a, Message> {
         let t = self.tokens;
         let total = j.steps.len().max(1);
         let current = j
             .steps
             .get(j.step)
-            .cloned()
-            .unwrap_or_else(|| tr!("Working").into());
+            .map_or_else(|| tr!("Working").to_string(), |(_, name)| name.clone());
 
         let mut items: Vec<Element<'a, Message>> = Vec::new();
-        for (i, name) in j.steps.iter().enumerate() {
+        for (i, (stage, name)) in j.steps.iter().enumerate() {
+            let (mark, color) = if i < j.step {
+                (icons::CHECK, t.ok)
+            } else if i == j.step {
+                (stage_icon(*stage), t.on_accent)
+            } else {
+                (stage_icon(*stage), t.faint)
+            };
+            let disc = container(icons::icon(mark, 15.0, color))
+                .center_x(Length::Fixed(28.0))
+                .center_y(Length::Fixed(28.0));
             let badge: Element<'a, Message> = if i < j.step {
-                container(icons::icon(icons::CHECK, 12.0, t.ok))
-                    .center_x(Length::Fixed(22.0))
-                    .center_y(Length::Fixed(22.0))
-                    .style(theme::disc(theme::with_alpha(t.ok, 0.18)))
+                disc.style(theme::disc(theme::with_alpha(t.ok, 0.18)))
                     .into()
             } else if i == j.step {
-                container(
-                    text((i + 1).to_string())
-                        .size(12)
-                        .font(semibold())
-                        .color(t.on_accent),
-                )
-                .center_x(Length::Fixed(22.0))
-                .center_y(Length::Fixed(22.0))
-                .style(theme::disc(t.accent_fill))
-                .into()
+                disc.style(theme::disc(t.accent_fill)).into()
             } else {
-                container(text((i + 1).to_string()).size(12).color(t.faint))
-                    .center_x(Length::Fixed(22.0))
-                    .center_y(Length::Fixed(22.0))
-                    .style(theme::ring(t.faint))
-                    .into()
+                disc.style(theme::ring(t.faint)).into()
             };
             let label_color = if i == j.step {
                 t.text
@@ -3392,17 +3401,12 @@ impl App {
 
         let asking = self.confirm_cancel == Some(j.id);
         let mut status: Vec<Element<'a, Message>> = vec![
-            text(tr!(
-                "Step {0} of {1}  -  {2}",
-                (j.step + 1).min(total),
-                total,
-                current
-            ))
-            .size(14)
-            .font(semibold())
-            .color(t.text)
-            .width(Length::Fill)
-            .into(),
+            text(current)
+                .size(14)
+                .font(semibold())
+                .color(t.text)
+                .width(Length::Fill)
+                .into(),
             text(jobs::percent_text(j.shown_progress))
                 .size(16)
                 .font(semibold())
@@ -3535,6 +3539,7 @@ impl App {
             .spacing(12);
             return section(
                 t,
+                icons::CPU,
                 tr!("This computer"),
                 column![
                     hardware,
@@ -3594,7 +3599,7 @@ impl App {
                 );
             }
         }
-        section(t, tr!("This computer"), col.into())
+        section(t, icons::CPU, tr!("This computer"), col.into())
     }
 
     // -------------------------------------------------------------- views: transcript
@@ -3783,11 +3788,16 @@ impl App {
             );
         }
         legend.push(
-            button(text(tr!("Save names")).size(12))
-                .padding([6, 10])
-                .style(theme::outline_btn(t))
-                .on_press(Message::SaveNames)
-                .into(),
+            button(icons::labelled(
+                icons::SAVE,
+                tr!("Save names"),
+                12.0,
+                t.text,
+            ))
+            .padding([6, 10])
+            .style(theme::outline_btn(t))
+            .on_press(Message::SaveNames)
+            .into(),
         );
         legend.push(icons::info_tip(
             tr!("Select text with the mouse, then Ctrl+C. The results are also saved as .txt, .srt, .vtt and .json \
@@ -3909,7 +3919,8 @@ impl App {
         } else {
             tr!("Translate")
         };
-        let button = button(text(label).size(13))
+        let color = if ready { t.text } else { t.faint };
+        let button = button(icons::labelled(icons::LANGUAGES, label, 13.0, color))
             .padding([7, 12])
             .style(theme::outline_btn(t))
             .on_press_maybe(ready.then_some(Message::Translate(id)));
@@ -3958,16 +3969,26 @@ impl App {
             .menu_style(theme::search_menu(t))
             .into(),
             self.translate_button(id, again, has_model, target.is_some()),
-            button(text(tr!("Import subtitles")).size(13))
-                .padding([7, 12])
-                .style(theme::outline_btn(t))
-                .on_press(Message::OpenImport(id))
-                .into(),
-            button(text(tr!("Export video")).size(13))
-                .padding([7, 12])
-                .style(theme::outline_btn(t))
-                .on_press(Message::ExportVideo(id))
-                .into(),
+            button(icons::labelled(
+                icons::CAPTIONS,
+                tr!("Import subtitles"),
+                13.0,
+                t.text,
+            ))
+            .padding([7, 12])
+            .style(theme::outline_btn(t))
+            .on_press(Message::OpenImport(id))
+            .into(),
+            button(icons::labelled(
+                icons::FILM,
+                tr!("Export video"),
+                13.0,
+                t.text,
+            ))
+            .padding([7, 12])
+            .style(theme::outline_btn(t))
+            .on_press(Message::ExportVideo(id))
+            .into(),
         ];
         if self.reviewable.contains(&id) {
             items.push(
@@ -3999,10 +4020,12 @@ impl App {
     fn settings_dialog(&self) -> Element<'_, Message> {
         let t = self.tokens;
 
-        let seg = |label: &'static str, value: &'static str| {
-            button(text(label).size(13))
+        let seg = |mark: &'static str, label: &'static str, value: &'static str| {
+            let chosen = self.settings.theme == value;
+            let color = if chosen { t.on_accent } else { t.text };
+            button(icons::labelled(mark, label, 13.0, color))
                 .padding([7, 14])
-                .style(theme::segment(t, self.settings.theme == value))
+                .style(theme::segment(t, chosen))
                 .on_press(Message::SetTheme(value.into()))
         };
         let languages: Vec<LanguageChoiceUi> = std::iter::once(LanguageChoiceUi(None))
@@ -4016,12 +4039,13 @@ impl App {
         );
         let appearance = section(
             t,
+            icons::SUN,
             tr!("Appearance"),
             column![
                 row![
-                    seg(tr!("System"), "system"),
-                    seg(tr!("Light"), "light"),
-                    seg(tr!("Dark"), "dark")
+                    seg(icons::MONITOR, tr!("System"), "system"),
+                    seg(icons::SUN, tr!("Light"), "light"),
+                    seg(icons::MOON, tr!("Dark"), "dark")
                 ]
                 .spacing(8),
                 row![
@@ -4047,6 +4071,7 @@ impl App {
         let out = self.output_dir();
         let folder = section(
             t,
+            icons::FOLDER,
             tr!("Results folder"),
             column![
                 text(clean_separators(&out.display().to_string()))
@@ -4109,6 +4134,7 @@ impl App {
         .spacing(12);
         let processing = section(
             t,
+            icons::SLIDERS,
             tr!("Processing"),
             column![speakers_row, cleanup_row].spacing(16).into(),
         );
@@ -4120,12 +4146,14 @@ impl App {
             processing,
             section(
                 t,
+                icons::USERS,
                 tr!("Profiles"),
                 profiles_ui::view(&self.profiles, &self.settings, t).map(Message::Profiles)
             ),
             self.models_section(),
             section(
                 t,
+                icons::SPARKLES,
                 tr!("Cloud AI (OpenRouter)"),
                 cloud_ui::view(&self.cloud, &self.settings, t).map(Message::Cloud)
             )
@@ -4173,6 +4201,7 @@ impl App {
             Err(e) => {
                 return section(
                     t,
+                    icons::DOWNLOAD,
                     tr!("Models"),
                     text(tr!(
                         "The model list could not be loaded: {0}",
@@ -4187,6 +4216,7 @@ impl App {
         let Some(det) = self.detection.as_ref() else {
             return section(
                 t,
+                icons::DOWNLOAD,
                 tr!("Models"),
                 row![
                     self.spinner(18.0, t.accent),
@@ -4250,7 +4280,7 @@ impl App {
         }
         // right after text cleanup, the last of the models above
         col = col.push(self.model_row(reg, Role::Translate, det));
-        section(t, tr!("Models"), col.into())
+        section(t, icons::DOWNLOAD, tr!("Models"), col.into())
     }
 
     fn model_row<'a>(
@@ -4426,8 +4456,29 @@ fn semibold() -> Font {
     }
 }
 
-fn section<'a>(t: Tokens, title: &'a str, body: Element<'a, Message>) -> Element<'a, Message> {
-    container(column![text(title).size(15).font(semibold()).color(t.text), body].spacing(14))
+/// The icon of a step of a transcription run.
+fn stage_icon(stage: pipeline::Stage) -> &'static str {
+    match stage {
+        pipeline::Stage::Transcribe => icons::MIC,
+        pipeline::Stage::Speakers => icons::USERS,
+        pipeline::Stage::Cleanup => icons::SPARKLES,
+        pipeline::Stage::Save => icons::SAVE,
+    }
+}
+
+fn section<'a>(
+    t: Tokens,
+    mark: &'static str,
+    title: &'a str,
+    body: Element<'a, Message>,
+) -> Element<'a, Message> {
+    let head = row![
+        icons::icon(mark, 17.0, t.accent),
+        text(title).size(15).font(semibold()).color(t.text)
+    ]
+    .spacing(8)
+    .align_y(Alignment::Center);
+    container(column![head, body].spacing(14))
         .padding(16)
         .width(Length::Fill)
         .style(theme::card(t))

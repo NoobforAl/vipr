@@ -86,10 +86,19 @@ fn known_names(library: &VoiceLibrary, diar_out: &Path, names: &mut Vec<String>)
     filled
 }
 
+/// What a step of a run does, so that it can be drawn without going by its name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stage {
+    Transcribe,
+    Speakers,
+    Cleanup,
+    Save,
+}
+
 #[derive(Debug, Clone)]
 pub enum Event {
     /// All steps of this run, in order (known before the first one starts).
-    Plan(Vec<String>),
+    Plan(Vec<(Stage, String)>),
     /// Step `index` (0-based) has started.
     Step(usize),
     /// What the current step is doing right now, in plain words.
@@ -696,14 +705,19 @@ pub fn run(input: &JobInput, emit: &mut dyn FnMut(Event)) -> Result<(), String> 
 
     // the steps of this run, and each step's share of the overall progress
     let mut steps: Vec<(&str, f32)> = vec![(tr!("Transcribing speech"), 0.55)];
+    let mut stages = vec![Stage::Transcribe];
     if diar_exe.is_some() {
         steps.push((tr!("Detecting speakers"), 0.15));
+        stages.push(Stage::Speakers);
     }
     if llm_exe.is_some() {
         steps.push((tr!("Cleaning up the text"), 0.25));
+        stages.push(Stage::Cleanup);
     }
     steps.push((tr!("Saving files"), 0.05));
-    emit(Event::Plan(steps.iter().map(|s| s.0.to_string()).collect()));
+    stages.push(Stage::Save);
+    let names = steps.iter().map(|s| s.0.to_string());
+    emit(Event::Plan(stages.into_iter().zip(names).collect()));
     let mut step = 0usize;
 
     // 1. speech to text

@@ -438,7 +438,6 @@
   "Start": "开始",
   "Start {waiting} files": "开始 {waiting} 个文件",
   "Starting": "正在开始",
-  "Step {0} of {1}  -  {2}": "第 {0} 步，共 {1} 步  -  {2}",
   "Stop": "停止",
   "Stopping": "正在停止",
   "Style": "样式",

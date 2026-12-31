@@ -1068,16 +1068,24 @@ impl App {
         let ws = &self.workspace;
         // Bordered, so each one reads as a button, and so a disabled one differs from an enabled one by more than a
         // shade of grey.
-        let small = |label: &'static str, msg: Option<Msg>| -> Element<'static, Message> {
-            button(text(label).size(13))
+        let small = |icon: &'static str,
+                     label: &'static str,
+                     msg: Option<Msg>|
+         -> Element<'static, Message> {
+            let color = if msg.is_some() { t.text } else { t.faint };
+            button(icons::labelled(icon, label, 13.0, color))
                 .padding([6, 12])
                 .style(theme::outline_btn(t))
                 .on_press_maybe(msg.map(Message::Workspace))
                 .into()
         };
         // the less common actions have no border until the pointer is over them, so New, Open and Save stand out
-        let quiet = |label: &'static str, msg: Option<Msg>| -> Element<'static, Message> {
-            button(text(label).size(13))
+        let quiet = |icon: &'static str,
+                     label: &'static str,
+                     msg: Option<Msg>|
+         -> Element<'static, Message> {
+            let color = if msg.is_some() { t.text } else { t.faint };
+            button(icons::labelled(icon, label, 13.0, color))
                 .padding([6, 12])
                 .style(theme::ghost(t))
                 .on_press_maybe(msg.map(Message::Workspace))
@@ -1104,8 +1112,8 @@ impl App {
             .align_y(Alignment::Center)
             .into(),
             iced::widget::space().width(10).into(),
-            small(tr!("New"), Some(Msg::New)),
-            small(tr!("Open..."), Some(Msg::Open)),
+            small(icons::FILE_PLUS, tr!("New"), Some(Msg::New)),
+            small(icons::FOLDER_OPEN, tr!("Open..."), Some(Msg::Open)),
         ];
         if !ws.recent.is_empty() {
             let recent: Vec<Recent> = ws.recent.iter().cloned().map(Recent).collect();
@@ -1120,20 +1128,53 @@ impl App {
                 .into(),
             );
         }
-        items.push(small(tr!("Save"), can_save.then_some(Msg::Save)));
-        items.push(quiet(tr!("Save as..."), has_clips.then_some(Msg::SaveAs)));
-        items.push(quiet(tr!("Undo"), ws.undo.next_undo().map(|_| Msg::Undo)));
-        items.push(quiet(tr!("Redo"), ws.undo.next_redo().map(|_| Msg::Redo)));
+        items.push(small(
+            icons::SAVE,
+            tr!("Save"),
+            can_save.then_some(Msg::Save),
+        ));
+        items.push(quiet(
+            icons::SAVE_AS,
+            tr!("Save as..."),
+            has_clips.then_some(Msg::SaveAs),
+        ));
+        // the two arrows say enough by themselves, and keep the bar on one line; the words are in their tooltips
+        let arrow = |icon: &'static str, label: &'static str, msg: Option<Msg>| {
+            let color = if msg.is_some() { t.text } else { t.faint };
+            icons::tip(
+                button(icons::icon(icon, 15.0, color))
+                    .padding(7)
+                    .style(theme::ghost(t))
+                    .on_press_maybe(msg.map(Message::Workspace)),
+                label,
+                t,
+            )
+        };
+        items.push(arrow(
+            icons::UNDO,
+            tr!("Undo"),
+            ws.undo.next_undo().map(|_| Msg::Undo),
+        ));
+        items.push(arrow(
+            icons::REDO,
+            tr!("Redo"),
+            ws.undo.next_redo().map(|_| Msg::Redo),
+        ));
         items.push(
-            button(text(tr!("History")).size(13))
-                .padding([6, 12])
-                .style(theme::ghost(t))
-                .on_press_maybe(
-                    ws.open
-                        .is_some()
-                        .then_some(Message::Go(crate::Page::Projects)),
-                )
-                .into(),
+            button(icons::labelled(
+                icons::HISTORY,
+                tr!("History"),
+                13.0,
+                if ws.open.is_some() { t.text } else { t.faint },
+            ))
+            .padding([6, 12])
+            .style(theme::ghost(t))
+            .on_press_maybe(
+                ws.open
+                    .is_some()
+                    .then_some(Message::Go(crate::Page::Projects)),
+            )
+            .into(),
         );
         // The row wraps, so on a narrow window the buttons drop to a second line instead of running off the edge.
         let bar = container(crate::layout::flow(items, 6.0, Length::Shrink))
@@ -1143,8 +1184,9 @@ impl App {
 
         let mut col = column![bar].spacing(10);
         if let Some((_, clips)) = &ws.restorable {
-            let button = |label: &'static str, msg: Msg, primary: bool| {
-                button(text(label).size(12))
+            let button = |icon: &'static str, label: &'static str, msg: Msg, primary: bool| {
+                let color = if primary { t.on_accent } else { t.text };
+                button(icons::labelled(icon, label, 12.0, color))
                     .padding([6, 12])
                     .style(move |theme_, status| {
                         if primary {
@@ -1158,8 +1200,8 @@ impl App {
             let (question, yes, no) = if ws.discarding {
                 (
                     tr!("Discard the unsaved project? It can't be brought back.").to_string(),
-                    button(tr!("Discard"), Msg::Discard, true),
-                    button(tr!("Keep"), Msg::DiscardKeep, false),
+                    button(icons::TRASH, tr!("Discard"), Msg::Discard, true),
+                    button(icons::X, tr!("Keep"), Msg::DiscardKeep, false),
                 )
             } else {
                 (
@@ -1168,8 +1210,8 @@ impl App {
                         "A project you didn't save last time has {n} recording.",
                         "A project you didn't save last time has {n} recordings."
                     ),
-                    button(tr!("Restore"), Msg::Restore, true),
-                    button(tr!("Discard"), Msg::DiscardAsk, false),
+                    button(icons::RESTORE, tr!("Restore"), Msg::Restore, true),
+                    button(icons::TRASH, tr!("Discard"), Msg::DiscardAsk, false),
                 )
             };
             col = col.push(
@@ -1194,8 +1236,12 @@ impl App {
     /// The Projects page: the open project, the ones opened lately, and what has happened in the open one.
     pub(crate) fn ws_projects_page(&self, t: Tokens, narrow: bool) -> Element<'_, Message> {
         let ws = &self.workspace;
-        let action = |label: &'static str, msg: Option<Message>| -> Element<'static, Message> {
-            button(text(label).size(13))
+        let action = |icon: &'static str,
+                      label: &'static str,
+                      msg: Option<Message>|
+         -> Element<'static, Message> {
+            let color = if msg.is_some() { t.text } else { t.faint };
+            button(icons::labelled(icon, label, 13.0, color))
                 .padding([6, 12])
                 .style(theme::outline_btn(t))
                 .on_press_maybe(msg)
@@ -1217,8 +1263,16 @@ impl App {
         .spacing(4)
         .width(Length::Fill);
         let actions = row![
-            action(tr!("New"), Some(Message::Workspace(Msg::New))),
-            action(tr!("Open..."), Some(Message::Workspace(Msg::Open))),
+            action(
+                icons::FILE_PLUS,
+                tr!("New"),
+                Some(Message::Workspace(Msg::New))
+            ),
+            action(
+                icons::FOLDER_OPEN,
+                tr!("Open..."),
+                Some(Message::Workspace(Msg::Open))
+            ),
         ]
         .spacing(8);
         let header: Element<'_, Message> = if narrow {
@@ -1273,17 +1327,24 @@ impl App {
                         .spacing(2)
                         .width(Length::Fill),
                         action(
+                            icons::SAVE,
                             tr!("Save"),
                             can_save.then_some(Message::Workspace(Msg::Save))
                         ),
                         action(
+                            icons::SAVE_AS,
                             tr!("Save as..."),
                             has_clips.then_some(Message::Workspace(Msg::SaveAs))
                         ),
-                        button(text(tr!("Recordings")).size(13))
-                            .padding([6, 12])
-                            .style(theme::primary(t))
-                            .on_press(Message::Back),
+                        button(icons::labelled(
+                            icons::VIDEO,
+                            tr!("Recordings"),
+                            13.0,
+                            t.on_accent
+                        ))
+                        .padding([6, 12])
+                        .style(theme::primary(t))
+                        .on_press(Message::Back),
                     ]
                     .spacing(8)
                     .align_y(Alignment::Center),
@@ -1334,6 +1395,7 @@ impl App {
                     .into()
             } else {
                 action(
+                    icons::FOLDER_OPEN,
                     tr!("Open"),
                     Some(Message::Workspace(Msg::OpenRecent(Recent(path.clone())))),
                 )
@@ -1685,7 +1747,12 @@ impl App {
                 ]
                 .spacing(2)
                 .width(Length::Fill),
-                button(text(tr!("New combination")).size(13))
+                button(icons::labelled(
+                    icons::PLUS,
+                    tr!("New combination"),
+                    13.0,
+                    t.text
+                ))
                     .padding([7, 12])
                     .style(theme::outline_btn(t))
                     .on_press(Message::Workspace(Msg::SeqNew)),
@@ -1869,7 +1936,7 @@ impl App {
                             .padding([8, 14])
                             .style(theme::outline_btn(t))
                             .on_press(Message::Workspace(Msg::AnswerDiscard)),
-                        button(text(tr!("Save")).size(13))
+                        button(icons::labelled(icons::SAVE, tr!("Save"), 13.0, t.on_accent))
                             .padding([8, 14])
                             .style(theme::primary(t))
                             .on_press(Message::Workspace(Msg::AnswerSave)),

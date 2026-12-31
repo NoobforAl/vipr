@@ -1272,22 +1272,36 @@ fn controls<'a>(
         (None, false, false) => tr!("Find chapters again").to_string(),
     };
     tracks.push(
-        button(label(find_label).size(13))
-            .padding([4, 10])
-            .on_press_maybe(finding_chapters.is_none().then_some(Msg::FindChapters))
-            .style(theme::action(t, false))
-            .into(),
+        button(
+            row![
+                icons::icon(icons::LIST, 14.0, t.text),
+                label(find_label).size(13)
+            ]
+            .spacing(5)
+            .align_y(Alignment::Center),
+        )
+        .padding([4, 10])
+        .on_press_maybe(finding_chapters.is_none().then_some(Msg::FindChapters))
+        .style(theme::action(t, false))
+        .into(),
     );
     let export_label = match exporting {
         Some(done) => tr!("Exporting... {0}", crate::jobs::percent_text(done)),
         None => tr!("Export video").to_string(),
     };
     tracks.push(
-        button(label(export_label).size(13))
-            .padding([4, 10])
-            .on_press_maybe(exporting.is_none().then_some(Msg::ExportVideo))
-            .style(theme::action(t, false))
-            .into(),
+        button(
+            row![
+                icons::icon(icons::FILM, 14.0, t.text),
+                label(export_label).size(13)
+            ]
+            .spacing(5)
+            .align_y(Alignment::Center),
+        )
+        .padding([4, 10])
+        .on_press_maybe(exporting.is_none().then_some(Msg::ExportVideo))
+        .style(theme::action(t, false))
+        .into(),
     );
     let chapter_title = chapter_at(&state.chapters, state.position)
         .map_or("", |i| state.chapters[i].title.as_str());
