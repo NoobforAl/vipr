@@ -369,7 +369,8 @@ impl Input {
         if at <= 0.0 {
             return;
         }
-        let mut target = (at * f64::from(ffi::AV_TIME_BASE)).round() as i64 + self.start_time();
+        let mut target =
+            ((at * f64::from(ffi::AV_TIME_BASE)).round() as i64).saturating_add(self.start_time());
         let context = self.context();
         // SAFETY: an opened input has a format
         let by_pts = unsafe { (*context.iformat).flags } & ffi::AVFMT_SEEK_TO_PTS as c_int != 0;

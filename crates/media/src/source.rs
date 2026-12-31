@@ -20,6 +20,9 @@ const JUMP_US: i64 = 10_000_000;
 const SOUND_LEAD_US: i64 = 5_000;
 const SOUND_GAP_US: i64 = 100_000;
 
+/// [`MAX_GAP_SECS`] in microseconds.
+const MAX_GAP_US: i64 = MAX_GAP_SECS * 1_000_000;
+
 /// Samples in one piece of the silence that fills a gap.
 const SILENCE: c_int = 4096;
 
@@ -44,6 +47,25 @@ struct Fill {
     at: i64,
     end: i64,
     step: i64,
+}
+
+/// [`rescale`] for times a file gives: one too large to hold is the furthest there is, not the `i64::MIN` FFmpeg
+/// answers with, which would read as long before the start.
+fn rescale_far(value: i64, from: ffi::AVRational, to: ffi::AVRational) -> i64 {
+    match rescale(value, from, to) {
+        ffi::AV_NOPTS_VALUE if value > 0 => i64::MAX,
+        out => out,
+    }
+}
+
+/// The time of a placed frame in `base`. One that stayed where the file put it keeps its own count exactly; any
+/// other is taken from where it was placed, so nothing [`Decoder::place`] did not allow gets through.
+fn stamped(own: i64, origin: i64, at: i64, placed: i64, base: ffi::AVRational) -> i64 {
+    if placed == at {
+        own.saturating_add(rescale(origin, MICROS, base))
+    } else {
+        rescale(placed, MICROS, base)
+    }
 }
 
 /// A frame of silence shaped like `like`.
@@ -172,7 +194,9 @@ impl Decoder {
             }
             if self.video {
                 let first = !self.begun;
-                self.stamp_video(&mut frame, origin);
+                if !self.stamp_video(&mut frame, origin) {
+                    continue;
+                }
                 if first && stand_in {
                     out.extend(Self::before(index, &frame).map(Queued::Fill));
                 }
@@ -196,7 +220,8 @@ impl Decoder {
             .duration
             .max(rescale(33_333, MICROS, first.time_base))
             .max(1);
-        (first.pts >= step).then_some(())?;
+        let end = rescale_far(first.pts, first.time_base, MICROS);
+        (first.pts >= step && end <= MAX_GAP_US).then_some(())?;
         Some(Fill {
             index,
             piece: first.share().ok()?,
@@ -209,7 +234,7 @@ impl Decoder {
     /// Silence for the `gap` microseconds before `next`.
     fn quiet(index: usize, next: &Frame, gap: i64) -> Option<Fill> {
         let samples = rescale(gap, MICROS, next.time_base);
-        (samples > 0).then_some(())?;
+        (samples > 0 && gap <= MAX_GAP_US).then_some(())?;
         Some(Fill {
             index,
             piece: silence(next).ok()?,
@@ -231,7 +256,7 @@ impl Decoder {
         let mut gap = at.saturating_sub(self.reached);
         if gap <= least {
             gap = 0;
-        } else if self.kept.saturating_add(gap) > MAX_GAP_SECS * 1_000_000 {
+        } else if self.kept.saturating_add(gap) > MAX_GAP_US {
             self.shift = self.shift.saturating_sub(gap);
             at = self.reached;
             gap = 0;
@@ -243,7 +268,8 @@ impl Decoder {
         (at, gap)
     }
 
-    fn stamp_video(&mut self, frame: &mut Frame, origin: i64) {
+    /// `false` for a picture to leave out: one from further before the start than any seek goes back.
+    fn stamp_video(&mut self, frame: &mut Frame, origin: i64) -> bool {
         let pts = match frame.best_effort_timestamp {
             ffi::AV_NOPTS_VALUE => self.next.unwrap_or(0),
             t => t,
@@ -253,20 +279,27 @@ impl Decoder {
         } else {
             self.step
         };
+        // a file can claim any length, and a length counts as time covered
+        let length = length.min(rescale_far(JUMP_US, MICROS, self.time_base));
         self.next = Some(pts.saturating_add(length));
-        let pts = pts.saturating_add(rescale(origin, MICROS, self.time_base));
-        // pictures far apart are ordinary in a recording of a screen; only a jump counts
-        self.place(
-            rescale(pts, self.time_base, MICROS),
-            rescale(length, self.time_base, MICROS),
+        let at = rescale_far(pts, self.time_base, MICROS).saturating_add(origin);
+        if at < -MAX_GAP_US {
+            return false;
+        }
+        // pictures far apart are ordinary in a recording of a screen; only a jump counts. A tick may be longer
+        // than the limit, so the length is bounded again here
+        let (placed, _) = self.place(
+            at,
+            rescale_far(length, self.time_base, MICROS).min(JUMP_US),
             JUMP_US,
         );
         frame.duration = length;
-        frame.pts = pts.saturating_add(rescale(self.shift, MICROS, self.time_base));
+        frame.pts = stamped(pts, origin, at, placed, self.time_base);
         frame.time_base = self.time_base;
         if self.sar.num > 0 && self.sar.den > 0 {
             frame.sample_aspect_ratio = self.sar;
         }
+        true
     }
 
     /// Times of sound are counted in samples, so a container that rounds to milliseconds adds no jitter. Gives the
@@ -282,16 +315,21 @@ impl Decoder {
             unsafe { ffi::av_channel_layout_default(&mut frame.ch_layout, channels) };
         }
         let samples = rational(1, frame.sample_rate);
+        // no codec's frame lasts this long at a real sample rate, and resampling one would fill the memory
+        let length = rescale_far(i64::from(frame.nb_samples), samples, MICROS);
+        if length > JUMP_US {
+            return None;
+        }
         if self.rate != frame.sample_rate {
             self.next = self
                 .next
-                .map(|n| rescale(n, rational(1, self.rate.max(1)), samples));
+                .map(|n| rescale_far(n, rational(1, self.rate.max(1)), samples));
             self.rate = frame.sample_rate;
         }
         let pts = match (frame.best_effort_timestamp, self.next) {
             (ffi::AV_NOPTS_VALUE, next) => next.unwrap_or(0),
             (t, next) => {
-                let t = rescale(t, self.time_base, samples);
+                let t = rescale_far(t, self.time_base, samples);
                 let slack = rescale(1, self.time_base, samples) + 1;
                 match next {
                     Some(next) if t.saturating_sub(next).saturating_abs() <= slack => next,
@@ -300,19 +338,22 @@ impl Decoder {
             }
         };
         self.next = Some(pts.saturating_add(i64::from(frame.nb_samples)));
-        let pts = pts.saturating_add(rescale(origin, MICROS, samples));
+        let at = rescale_far(pts, samples, MICROS).saturating_add(origin);
+        if at < -MAX_GAP_US {
+            return None;
+        }
         let least = if self.begun {
             SOUND_GAP_US
         } else {
             SOUND_LEAD_US
         };
         let covered = self.reached;
-        let length = rescale(i64::from(frame.nb_samples), samples, MICROS);
-        let (at, gap) = self.place(rescale(pts, samples, MICROS), length, least);
-        if at.saturating_add(length) <= covered && covered.saturating_sub(at) > SOUND_GAP_US {
+        let (placed, gap) = self.place(at, length, least);
+        if placed.saturating_add(length) <= covered && covered.saturating_sub(placed) > SOUND_GAP_US
+        {
             return None;
         }
-        frame.pts = pts.saturating_add(rescale(self.shift, MICROS, samples));
+        frame.pts = stamped(pts, origin, at, placed, samples);
         frame.duration = i64::from(frame.nb_samples);
         frame.time_base = samples;
         Some(gap)
@@ -389,7 +430,10 @@ impl Source {
         } else {
             0.0
         };
-        let origin = -(input.start_time() + (start * f64::from(ffi::AV_TIME_BASE)).round() as i64);
+        let origin = input
+            .start_time()
+            .saturating_add((start * f64::from(ffi::AV_TIME_BASE)).round() as i64)
+            .saturating_neg();
         input.seek(start);
         Self::new(input, &wanted, origin, cancel)
     }
@@ -487,7 +531,7 @@ impl Source {
             return;
         }
         let time_base = self.input.stream(index).time_base;
-        let mut dts = rescale(self.packet.dts, time_base, MICROS).saturating_add(jumps.offset);
+        let mut dts = rescale_far(self.packet.dts, time_base, MICROS).saturating_add(jumps.offset);
         if let Some((last, next)) = jumps.last[index]
             && (dts.saturating_sub(next).saturating_abs() > JUMP_US
                 || dts.saturating_add(100_000) < last)
@@ -495,9 +539,9 @@ impl Source {
             jumps.offset = jumps.offset.saturating_sub(dts.saturating_sub(next));
             dts = next;
         }
-        let length = rescale(self.packet.duration.max(0), time_base, MICROS);
+        let length = rescale_far(self.packet.duration.max(0), time_base, MICROS).min(JUMP_US);
         jumps.last[index] = Some((dts, dts.saturating_add(length)));
-        let shift = rescale(jumps.offset, MICROS, time_base);
+        let shift = rescale_far(jumps.offset, MICROS, time_base);
         self.packet.dts = self.packet.dts.saturating_add(shift);
         if self.packet.pts != ffi::AV_NOPTS_VALUE {
             self.packet.pts = self.packet.pts.saturating_add(shift);
@@ -509,17 +553,17 @@ impl Source {
 mod tests {
     use super::*;
 
-    /// Sound whose times go back (two recordings badly joined) is left out until it catches up.
-    #[test]
-    fn sound_that_repeats_time_is_left_out() {
-        let mut decoder = Decoder {
+    const LIMIT: i64 = MAX_GAP_SECS * 1_000_000;
+
+    fn decoder(time_base: ffi::AVRational, video: bool) -> Decoder {
+        Decoder {
             // SAFETY: looking up a decoder by id
             context: CodecContext::new(unsafe {
                 ffi::avcodec_find_decoder(ffi::AVCodecID::AV_CODEC_ID_PCM_S16LE)
             })
             .unwrap(),
-            time_base: rational(1, 1_000),
-            video: false,
+            time_base,
+            video,
             next: None,
             rate: 0,
             step: 1,
@@ -528,7 +572,118 @@ mod tests {
             kept: 0,
             shift: 0,
             begun: false,
-        };
+        }
+    }
+
+    fn picture(decoder: &mut Decoder, at: i64, duration: i64) -> Frame {
+        let mut frame = Frame::new();
+        frame.best_effort_timestamp = at;
+        frame.duration = duration;
+        let _ = decoder.stamp_video(&mut frame, 0);
+        frame
+    }
+
+    /// Sound: the frame as stamped and the silence before it, unless it was left out.
+    fn sound(decoder: &mut Decoder, at: i64, rate: c_int) -> Option<(Frame, i64)> {
+        let mut frame = Frame::new();
+        frame.sample_rate = rate;
+        frame.nb_samples = 800;
+        frame.best_effort_timestamp = at;
+        let gap = decoder.stamp_audio(&mut frame, 0)?;
+        Some((frame, gap))
+    }
+
+    fn micros_of(frame: &Frame) -> i64 {
+        rescale(frame.pts, frame.time_base, MICROS)
+    }
+
+    /// A length the file claims is not time covered: it must not let later gaps through uncounted.
+    #[test]
+    fn a_picture_claiming_to_last_forever_covers_little() {
+        let mut decoder = decoder(rational(1, 1_000), true);
+        let day = 86_400_000;
+        let first = picture(&mut decoder, 0, 100 * day);
+        assert!(rescale(first.duration, first.time_base, MICROS) <= JUMP_US);
+        for n in 1..50 {
+            let next = picture(&mut decoder, n * 100 * day, 100 * day);
+            let at = micros_of(&next);
+            assert!((0..=LIMIT + n * JUMP_US).contains(&at), "{n}: {at}");
+        }
+    }
+
+    /// One tick of this time base is longer than any picture may claim to last.
+    #[test]
+    fn a_tick_of_days_covers_little_either() {
+        let mut decoder = decoder(rational(1_000_000, 1), true);
+        for n in 0..50 {
+            let frame = picture(&mut decoder, n, 1);
+            assert!(rescale(frame.duration, frame.time_base, MICROS) <= JUMP_US);
+            assert!(
+                decoder.reached <= LIMIT + (n + 1) * JUMP_US,
+                "{}",
+                decoder.reached
+            );
+        }
+    }
+
+    /// `av_rescale_q` says `i64::MIN` for a time too large to hold, which reads as long before the start.
+    #[test]
+    fn a_time_too_large_to_hold_is_a_gap_to_close() {
+        let seconds = rational(1, 1);
+        let huge = i64::MAX / 10;
+
+        let mut pictures = decoder(seconds, true);
+        picture(&mut pictures, 0, 1);
+        let late = picture(&mut pictures, huge, 1);
+        assert!((0..=JUMP_US).contains(&micros_of(&late)), "{}", late.pts);
+        let back = picture(&mut pictures, 1, 1);
+        assert!(
+            (0..=2 * JUMP_US).contains(&micros_of(&back)),
+            "{}",
+            back.pts
+        );
+
+        let mut sounds = decoder(seconds, false);
+        sound(&mut sounds, 0, 8_000).unwrap();
+        let (late, gap) = sound(&mut sounds, huge, 8_000).unwrap();
+        assert!(gap <= LIMIT, "{gap}");
+        assert!((0..=JUMP_US).contains(&micros_of(&late)), "{}", late.pts);
+
+        // as the first frame it has nothing before it to fill
+        let mut first = decoder(seconds, true);
+        let frame = picture(&mut first, huge, 1);
+        assert!(Decoder::before(0, &frame).is_none(), "{}", frame.pts);
+    }
+
+    #[test]
+    fn a_fill_past_the_limit_is_refused() {
+        let mut frame = Frame::new();
+        frame.format = ffi::AVPixelFormat::AV_PIX_FMT_GRAY8 as c_int;
+        frame.width = 2;
+        frame.height = 2;
+        // SAFETY: our own frame, described before its buffers are made
+        assert_eq!(unsafe { ffi::av_frame_get_buffer(frame.as_ptr(), 0) }, 0);
+        frame.time_base = rational(1, 1_000);
+        frame.duration = 33;
+        frame.pts = MAX_GAP_SECS * 1_000;
+        assert!(Decoder::before(0, &frame).is_some());
+        frame.pts += 1;
+        assert!(Decoder::before(0, &frame).is_none());
+    }
+
+    /// At a made-up sample rate a few samples would last hours, and fill the memory when resampled.
+    #[test]
+    fn sound_lasting_longer_than_any_frame_is_left_out() {
+        let mut decoder = decoder(rational(1, 1_000), false);
+        assert!(sound(&mut decoder, 0, 1).is_none());
+        assert_eq!(decoder.reached, 0);
+        assert!(sound(&mut decoder, 0, 8_000).is_some());
+    }
+
+    /// Sound whose times go back (two recordings badly joined) is left out until it catches up.
+    #[test]
+    fn sound_that_repeats_time_is_left_out() {
+        let mut decoder = decoder(rational(1, 1_000), false);
         let mut kept = |millis: i64| {
             let mut frame = Frame::new();
             frame.sample_rate = 8_000;
