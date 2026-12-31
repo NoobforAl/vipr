@@ -4,6 +4,7 @@ members = [
   "crates/gpu-detect",
   "crates/engine",
   "crates/engine-cli",
+  "crates/media",
   "crates/app",
   "crates/i18n-macros",
   "crates/asr-worker",
@@ -15,6 +16,7 @@ default-members = [
   "crates/gpu-detect",
   "crates/engine",
   "crates/engine-cli",
+  "crates/media",
   "crates/app",
   "crates/i18n-macros",
 ]

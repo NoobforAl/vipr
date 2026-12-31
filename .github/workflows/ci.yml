@@ -21,6 +21,7 @@ env:
   CARGO_TERM_COLOR: always
   # warnings fail the build here, as `make lint` does
   RUSTFLAGS: -D warnings
+  VCPKG_COMMIT: e718146b7d5cdb124b7c2634696df6598a8f8dc7
 
 jobs:
   lint:
@@ -50,7 +51,8 @@ jobs:
   clippy-test:
     name: Clippy and tests (Windows)
     runs-on: windows-latest
-    timeout-minutes: 90
+    # a first run without a cache also builds FFmpeg, which takes hours
+    timeout-minutes: 300
     steps:
       - uses: actions/checkout@v7
 
@@ -64,6 +66,35 @@ jobs:
       - name: Build tools (libclang 18)
         shell: pwsh
         run: ./scripts/setup-build-tools.ps1
+
+      # FFmpeg is linked into the app. The vcpkg commit is pinned so the cache stays valid.
+      - name: FFmpeg cache
+        id: ffmpeg-cache
+        uses: actions/cache/restore@v6
+        with:
+          path: vcpkg-cache
+          key: ffmpeg-${{ runner.os }}-${{ env.VCPKG_COMMIT }}-${{ hashFiles('scripts/setup-ffmpeg.ps1') }}
+
+      - name: FFmpeg libraries (vcpkg)
+        shell: pwsh
+        run: |
+          $root = $env:VCPKG_INSTALLATION_ROOT
+          git -C $root fetch --quiet origin $env:VCPKG_COMMIT
+          git -C $root checkout --quiet $env:VCPKG_COMMIT
+          & "$root\bootstrap-vcpkg.bat" -disableMetrics
+          New-Item -ItemType Directory -Force vcpkg-cache | Out-Null
+          $env:VCPKG_BINARY_SOURCES = "clear;files,$PWD\vcpkg-cache,readwrite"
+          "VCPKG_ROOT=$root" >> $env:GITHUB_ENV
+          $env:VCPKG_ROOT = $root
+          ./scripts/setup-ffmpeg.ps1
+
+      # saved right away, so a later failing step does not throw the long build away
+      - name: Save the FFmpeg cache
+        if: steps.ffmpeg-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v6
+        with:
+          path: vcpkg-cache
+          key: ${{ steps.ffmpeg-cache.outputs.cache-primary-key }}
 
       # the workers compile whisper.cpp and llama.cpp, which takes a while the first time
       - uses: Swatinem/rust-cache@v2
