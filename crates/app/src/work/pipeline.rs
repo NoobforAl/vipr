@@ -703,18 +703,19 @@ pub fn run(input: &JobInput, emit: &mut dyn FnMut(Event)) -> Result<(), String> 
         .as_ref()
         .and_then(|_| find_worker("llm-worker"));
 
-    // the steps of this run, and each step's share of the overall progress
-    let mut steps: Vec<(&str, f32)> = vec![(tr!("Transcribing speech"), 0.55)];
+    // The steps of this run, and each step's share of the overall progress, after the times of a 5 hour recording on a
+    // 4 GB GPU: speakers are mostly found while the speech is transcribed, and the cleanup takes the longest.
+    let mut steps: Vec<(&str, f32)> = vec![(tr!("Transcribing speech"), 0.40)];
     let mut stages = vec![Stage::Transcribe];
     if diar_exe.is_some() {
-        steps.push((tr!("Detecting speakers"), 0.15));
+        steps.push((tr!("Detecting speakers"), 0.05));
         stages.push(Stage::Speakers);
     }
     if llm_exe.is_some() {
-        steps.push((tr!("Cleaning up the text"), 0.25));
+        steps.push((tr!("Cleaning up the text"), 0.53));
         stages.push(Stage::Cleanup);
     }
-    steps.push((tr!("Saving files"), 0.05));
+    steps.push((tr!("Saving files"), 0.02));
     stages.push(Stage::Save);
     let names = steps.iter().map(|s| s.0.to_string());
     emit(Event::Plan(stages.into_iter().zip(names).collect()));

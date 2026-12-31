@@ -3,7 +3,7 @@
 //! Own executable because whisper.cpp and llama.cpp each bundle ggml and cannot share a binary
 //! (PLAN.md, Phase 0 finding 2). The app starts it and reads JSON-lines events from stdout.
 //!
-//!   llm-worker --model Qwen3-4B-Instruct-2507-Q4_K_M.gguf --input utterances.json --out refined.json \
+//!   llm-worker --model Qwen3.5-4B-Q4_K_M.gguf --input utterances.json --out refined.json \
 //!              [--glossary glossary.txt] [--cpu] [--ctx 4096] [--mode refine|translate|compare|chapters]
 //!
 //! With `--engine openrouter --remote-model <id>` (and no `--model`) a cloud model on OpenRouter answers instead;
@@ -88,7 +88,7 @@ struct Args {
     /// Which model answers
     #[arg(long, value_enum, default_value_t)]
     engine: Engine,
-    /// GGUF model file (Qwen3-4B-Instruct-2507 recommended); needed for the local engine
+    /// GGUF model file (Qwen3.5-4B recommended); needed for the local engine
     #[arg(long)]
     model: Option<PathBuf>,
     /// OpenRouter model id, e.g. `openai/gpt-4o-mini`; needed for the OpenRouter engine

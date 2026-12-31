@@ -152,7 +152,7 @@
       "languages": ["multilingual"],
       "min_vram_mb": 3000,
       "backends": ["cuda", "vulkan", "metal", "cpu"],
-      "presets": ["balanced", "best"],
+      "presets": [],
       "notes": "Same family as the Python refine step (there 4-bit bitsandbytes). Translation quality varies a lot per language."
     },
     {
@@ -302,8 +302,8 @@
       "languages": ["multilingual"],
       "min_vram_mb": 3400,
       "backends": ["cuda", "vulkan", "metal", "cpu"],
-      "presets": [],
-      "notes": "Newer Qwen model, used with its thinking mode off. Third-party GGUF conversion. Not tested for cleanup yet."
+      "presets": ["balanced", "best"],
+      "notes": "Newer Qwen model, used with its thinking mode off. Third-party GGUF conversion. Restored punctuation and found chapters better than Qwen3 4B in tests on a 4 GB GPU."
     },
     {
       "id": "gemma-3-4b-it-q4_k_m",

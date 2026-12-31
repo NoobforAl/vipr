@@ -3337,10 +3337,6 @@ impl App {
     fn running_panel<'a>(&'a self, j: &'a Job) -> Element<'a, Message> {
         let t = self.tokens;
         let total = j.steps.len().max(1);
-        let current = j
-            .steps
-            .get(j.step)
-            .map_or_else(|| tr!("Working").to_string(), |(_, name)| name.clone());
 
         let mut items: Vec<Element<'a, Message>> = Vec::new();
         for (i, (stage, name)) in j.steps.iter().enumerate() {
@@ -3378,7 +3374,7 @@ impl App {
             if i + 1 < total {
                 items.push(
                     container(space::horizontal())
-                        .width(Length::Fixed(26.0))
+                        .width(Length::Fixed(14.0))
                         .height(Length::Fixed(1.0))
                         .style(theme::rounded_fill(
                             if i < j.step { t.ok } else { t.rule },
@@ -3388,7 +3384,7 @@ impl App {
                 );
             }
         }
-        let stepper = layout::flow(items, 8.0, Length::Shrink);
+        let stepper = layout::flow(items, 6.0, Length::Shrink);
 
         let elapsed = j.started.map(|s| s.elapsed().as_secs()).unwrap_or(0);
         let eta = (j.progress > 0.04 && j.progress < 1.0)
@@ -3401,16 +3397,11 @@ impl App {
 
         let asking = self.confirm_cancel == Some(j.id);
         let mut status: Vec<Element<'a, Message>> = vec![
-            text(current)
-                .size(14)
-                .font(semibold())
-                .color(t.text)
-                .width(Length::Fill)
-                .into(),
             text(jobs::percent_text(j.shown_progress))
                 .size(16)
                 .font(semibold())
                 .color(t.accent)
+                .width(Length::Fill)
                 .into(),
         ];
         if !asking {

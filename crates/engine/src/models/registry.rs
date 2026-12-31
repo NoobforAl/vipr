@@ -478,7 +478,7 @@ mod tests {
         );
         assert_eq!(
             reg.recommend(Role::Llm, Preset::Best, &d).unwrap().id,
-            "qwen3-4b-instruct-2507-q4_k_m"
+            "qwen3.5-4b-q4_k_m"
         );
     }
 

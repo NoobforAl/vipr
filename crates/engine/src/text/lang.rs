@@ -252,7 +252,7 @@ const TRANSLATEGEMMA_NAMES: &[(&str, &str)] = &[
 ];
 
 /// The code and name TranslateGemma's prompt uses for `code`, if the model knows the language. A
-/// regional code falls back to its language, as in [`language`].
+/// regional code falls back to its language, and another spelling (`zh`) to the one [`language`] reads it as.
 pub fn translategemma_name(code: &str) -> Option<(&'static str, &'static str)> {
     let code = code.trim().replace('_', "-");
     let find = |c: &str| {
@@ -261,7 +261,9 @@ pub fn translategemma_name(code: &str) -> Option<(&'static str, &'static str)> {
             .find(|(k, _)| k.eq_ignore_ascii_case(c))
             .copied()
     };
-    find(&code).or_else(|| find(code.split('-').next()?))
+    find(&code)
+        .or_else(|| find(code.split('-').next()?))
+        .or_else(|| find(language(&code)?.code))
 }
 
 /// Scripts a correct translation into `code` may be written in. Empty when unknown, which turns the
@@ -415,6 +417,7 @@ mod tests {
         assert_eq!(translategemma_name("de"), Some(("de", "German")));
         assert_eq!(translategemma_name("EN_gb"), Some(("en", "English")));
         assert_eq!(translategemma_name("zh-Hant"), Some(("zh-Hant", "Chinese")));
+        assert_eq!(translategemma_name("zh"), Some(("zh-Hans", "Chinese")));
         assert_eq!(translategemma_name("km"), Some(("km", "Central Khmer")));
         assert_eq!(translategemma_name("fil"), None);
         assert_eq!(translategemma_name(""), None);
