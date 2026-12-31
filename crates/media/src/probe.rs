@@ -6,7 +6,7 @@ use ffmpeg_next::ffi;
 use serde::{Deserialize, Serialize};
 
 use crate::ff::{self, Input, seconds};
-use crate::graph::{clockwise_degrees, stream_matrix};
+use crate::graph::{clockwise_degrees, display_width, stream_matrix};
 use crate::{Cancel, Result};
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
@@ -18,7 +18,8 @@ pub struct AudioTrack {
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct Probe {
     pub duration_secs: Option<f64>,
-    /// Size of the picture as shown: rotation is already applied. 0 when there is no picture.
+    /// Size of the picture as shown, in square pixels: the pixel shape and the rotation are already applied.
+    /// 0 when there is no picture.
     pub width: u32,
     pub height: u32,
     pub fps: Option<f64>,
@@ -53,7 +54,8 @@ pub fn probe(path: &Path) -> Result<Probe> {
         // SAFETY: every stream has parameters
         let par = unsafe { &*stream.codecpar };
         out.has_video = true;
-        (out.width, out.height) = (par.width.max(0) as u32, par.height.max(0) as u32);
+        let width = display_width(par.width.max(0), input.pixel_shape(index));
+        (out.width, out.height) = (width.max(0) as u32, par.height.max(0) as u32);
         out.fps = [stream.avg_frame_rate, stream.r_frame_rate]
             .into_iter()
             .find(|r| ff::valid(*r))

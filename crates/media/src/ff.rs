@@ -338,6 +338,18 @@ impl Input {
         self.streams_of(ffi::AVMediaType::AVMEDIA_TYPE_AUDIO)
     }
 
+    /// The shape of a stream's pixels, the container's word before the video's own. `0/1` when unknown.
+    pub(crate) fn pixel_shape(&self, index: usize) -> ffi::AVRational {
+        // SAFETY: an opened input and one of its streams; neither is changed
+        unsafe {
+            ffi::av_guess_sample_aspect_ratio(
+                self.ctx,
+                ptr::from_ref(self.stream(index)).cast_mut(),
+                ptr::null_mut(),
+            )
+        }
+    }
+
     /// Where the file's own clock starts, in microseconds. Times everywhere else count from here.
     pub(crate) fn start_time(&self) -> i64 {
         match self.context().start_time {

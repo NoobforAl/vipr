@@ -32,6 +32,9 @@ struct Decoder {
     rate: c_int,
     /// One frame's length in the stream's time base, when frames don't say.
     step: i64,
+    /// The pixel shape the container gives, which goes before the video's own, as `av_guess_sample_aspect_ratio`
+    /// has it. `0/x` when it gives none.
+    sar: ffi::AVRational,
 }
 
 impl Decoder {
@@ -79,6 +82,7 @@ impl Decoder {
             next: None,
             rate: 0,
             step,
+            sar: stream.sample_aspect_ratio,
         })
     }
 
@@ -125,6 +129,9 @@ impl Decoder {
         frame.duration = length;
         frame.pts = pts + rescale(origin, MICROS, self.time_base);
         frame.time_base = self.time_base;
+        if self.sar.num > 0 && self.sar.den > 0 {
+            frame.sample_aspect_ratio = self.sar;
+        }
     }
 
     /// Times of sound are counted in samples, so a container that rounds to milliseconds adds no jitter.

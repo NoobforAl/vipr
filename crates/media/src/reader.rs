@@ -16,6 +16,10 @@ pub(crate) struct Pipe {
     stream: usize,
     kind: Kind,
     chain: String,
+    /// The chain used until a frame has come out: it also fills in what a stream that starts late leaves empty.
+    /// A later chain must not, or it would fill everything already given once more.
+    opening: String,
+    begun: bool,
     active: Option<Active>,
     /// A frame the current chain can't take, waiting for it to finish.
     changed: Option<Frame>,
@@ -37,12 +41,20 @@ struct Active {
 unsafe impl Send for Active {}
 
 impl Pipe {
-    pub(crate) fn new(source: Source, stream: usize, kind: Kind, chain: String) -> Self {
+    pub(crate) fn new(
+        source: Source,
+        stream: usize,
+        kind: Kind,
+        opening: String,
+        chain: String,
+    ) -> Self {
         Self {
             source,
             stream,
             kind,
             chain,
+            opening,
+            begun: false,
             active: None,
             changed: None,
             ended: false,
@@ -57,7 +69,12 @@ impl Pipe {
             Kind::Audio => Vec::new(),
         };
         let mut graph = Graph::new()?;
-        let (input, sink) = graph.linear(&shape, frame.time_base, &turn, &self.chain)?;
+        let chain = if self.begun {
+            &self.chain
+        } else {
+            &self.opening
+        };
+        let (input, sink) = graph.linear(&shape, frame.time_base, &turn, chain)?;
         Ok(Active {
             graph,
             shape,
@@ -86,7 +103,10 @@ impl Pipe {
         loop {
             if let Some(active) = &mut self.active {
                 match active.graph.pull(active.sink, out, true)? {
-                    Pull::Frame => return Ok(true),
+                    Pull::Frame => {
+                        self.begun = true;
+                        return Ok(true);
+                    }
                     Pull::End => {
                         self.active = None;
                         if self.changed.is_none() {
@@ -182,13 +202,22 @@ impl VideoReader {
                 .ok_or_else(|| Error::NoVideo(path.to_path_buf()))?;
             Ok(vec![stream])
         })?;
-        let chain = format!(
-            "trim=start=0,fps={fps},\
-             scale={width}:{height}:flags=fast_bilinear:out_color_matrix=bt709:out_range=tv,\
-             setsar=1,format=yuv420p"
-        );
+        // `start_time` repeats the first picture over a gap before it, so frame n stays at n / fps
+        let chain = |from: &str| {
+            format!(
+                "trim=start=0,fps={fps}{from},\
+                 scale={width}:{height}:flags=fast_bilinear:out_color_matrix=bt709:out_range=tv,\
+                 setsar=1,format=yuv420p"
+            )
+        };
         Ok(Self {
-            pipe: Pipe::new(source, stream, Kind::Video, chain),
+            pipe: Pipe::new(
+                source,
+                stream,
+                Kind::Video,
+                chain(":start_time=0"),
+                chain(""),
+            ),
             format,
             frame: Frame::new(),
         })
@@ -279,11 +308,15 @@ impl AudioReader {
             ffi::av_channel_layout_default(&mut layout, i32::from(channels));
             graph::describe_layout(&layout)
         };
-        let chain = format!(
-            "atrim=start=0,aformat=sample_fmts=flt:sample_rates={rate}:channel_layouts={layout}"
-        );
+        // `first_pts` puts silence in a gap before the first sample, so the count of samples stays the time
+        let chain = |from: &str| {
+            format!(
+                "atrim=start=0{from},aformat=sample_fmts=flt:sample_rates={rate}:channel_layouts={layout}"
+            )
+        };
+        let padded = format!(",aresample={rate}:async=1:first_pts=0");
         Ok(Self {
-            pipe: Pipe::new(source, stream, Kind::Audio, chain),
+            pipe: Pipe::new(source, stream, Kind::Audio, chain(&padded), chain("")),
             channels: usize::from(channels),
             frame: Frame::new(),
             used: 0,

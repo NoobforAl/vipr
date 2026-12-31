@@ -297,6 +297,27 @@ fn no_streams() -> Error {
     Error::Ffmpeg("Output file does not contain any stream".into())
 }
 
+/// For one recording with pixels that are not square: the size its picture shows at, upright. A joined picture
+/// is made of square pixels before anything is drawn on it.
+fn shown_size(job: &Export, inputs: &[Input]) -> Option<(c_int, c_int)> {
+    if matches!(job.filters, Filters::Complex(_)) {
+        return None;
+    }
+    let input = inputs.first()?;
+    let index = *input.video_streams().first()?;
+    let stream = input.stream(index);
+    // SAFETY: every stream has parameters
+    let par = unsafe { &*stream.codecpar };
+    let (mut width, mut height, mut shape) = (par.width, par.height, input.pixel_shape(index));
+    let turned = graph::stream_matrix(stream).map_or(0.0, |m| graph::clockwise_degrees(&m));
+    if (turned % 180.0 - 90.0).abs() < 1.0 {
+        (width, height) = (height, width);
+        shape = rational(shape.den, shape.num);
+    }
+    let shown = graph::display_width(width, shape);
+    (shown != width).then_some((shown, height))
+}
+
 /// The filter graph of a job, as a `-filter_complex` string.
 fn description(job: &Export, inputs: &[Input]) -> Result<String> {
     let first = || inputs.first().ok_or_else(|| no_match("0:v:0"));
@@ -571,10 +592,11 @@ pub(crate) fn export(job: &Export, cancel: &Cancel, progress: &mut dyn FnMut(f64
         .map(|path| Input::open(path, cancel))
         .collect::<Result<Vec<_>>>()?;
     let desc = description(job, &inputs)?;
+    let shown = shown_size(job, &inputs);
 
     // the graph, and which streams its open inputs ask for
     let mut graph = Graph::new()?;
-    let (pads_in, pads_out) = graph.parse(&desc)?;
+    let (pads_in, pads_out) = graph.parse_for(&desc, shown)?;
     let mut asked = Vec::new();
     for pad in pads_in {
         let label = pad.label.clone().unwrap_or_default();
@@ -599,6 +621,9 @@ pub(crate) fn export(job: &Export, cancel: &Cancel, progress: &mut dyn FnMut(f64
     let wanted: Vec<(usize, usize)> = asked.iter().map(|a| (a.0, a.1)).collect();
     let first = first_frames(&mut sources, &wanted)?;
     let mut feeds = Vec::new();
+    // pictures that only start after their file does, where the graph restarts the clock of each part
+    let restarts = !matches!(job.filters, Filters::Direct { .. });
+    let mut late = Vec::new();
     let mut colors = None;
     let mut input_rate = None;
     for ((file, stream, kind, pad), first) in asked.into_iter().zip(first) {
@@ -623,7 +648,7 @@ pub(crate) fn export(job: &Export, cancel: &Cancel, progress: &mut dyn FnMut(f64
                 (shape, time_base)
             }
         };
-        let turn = match kind {
+        let before = match kind {
             Kind::Video => {
                 if ff::valid(rate) {
                     input_rate.get_or_insert(rate);
@@ -631,15 +656,28 @@ pub(crate) fn export(job: &Export, cancel: &Cancel, progress: &mut dyn FnMut(f64
                 if let Some(f) = &first {
                     colors.get_or_insert((f.color_primaries, f.color_trc, f.chroma_location));
                 }
-                graph::rotation(match &first {
+                // only a joined picture needs square pixels, to fit recordings of different shapes into one. One
+                // recording keeps its stored size and pixel shape.
+                let mut before = if matches!(job.filters, Filters::Complex(_)) {
+                    graph::square_pixels(&shape)
+                } else {
+                    Vec::new()
+                };
+                before.extend(graph::rotation(match &first {
                     Some(f) => graph::matrix(f, info),
                     None => graph::stream_matrix(info),
-                })
+                }));
+                before
             }
-            Kind::Audio => Vec::new(),
+            // silence for a gap before the first sample, or in the middle: the sound stays at its time also
+            // where the clock restarts, and in files and players that keep no times
+            Kind::Audio => vec![(
+                "aresample",
+                vec![("async", "1".to_string()), ("first_pts", "0".to_string())],
+            )],
         };
         let filter = graph.source(&shape, time_base)?;
-        let last = graph.chain(filter, &turn)?;
+        let last = graph.chain(filter, &before)?;
         graph.link(last, 0, pad.filter, pad.pad)?;
         feeds.push(Feed {
             file,
@@ -651,11 +689,31 @@ pub(crate) fn export(job: &Export, cancel: &Cancel, progress: &mut dyn FnMut(f64
             closed: false,
             convert: Converter::new(),
         });
+        if let Some(first) = first
+            && kind == Kind::Video
+            && restarts
+            && first.pts >= first.duration.max(1)
+        {
+            late.push((feeds.len() - 1, first));
+        }
     }
 
     // the outputs, converted to what the encoders take
     let sinks = connect_outputs(job, &mut graph, pads_out, sources.first().map(|s| &s.input))?;
     graph.configure()?;
+    // the first picture stands in for the gap before it
+    for (feed, mut picture) in late {
+        graph::drop_matrix(&mut picture);
+        let (step, end) = (picture.duration.max(1), picture.pts);
+        // a broken clock is not worth that many pictures
+        if end / step > 100_000 {
+            continue;
+        }
+        for at in 0..(end + step - 1) / step {
+            picture.pts = at * step;
+            graph.push(feeds[feed].filter, &picture)?;
+        }
+    }
 
     let mut muxer = Muxer::new(&job.format, &job.output)?;
     let global_header = muxer.wants_global_header();
@@ -820,7 +878,9 @@ pub(crate) fn export(job: &Export, cancel: &Cancel, progress: &mut dyn FnMut(f64
         };
         let file = feeds[hungry].file;
         match sources[file].next()? {
-            Some(Event::Frame(stream, frame)) => {
+            Some(Event::Frame(stream, mut frame)) => {
+                // the graph turns the pixels; the output must not be told to turn them again
+                graph::drop_matrix(&mut frame);
                 for feed in feeds
                     .iter_mut()
                     .filter(|f| (f.file, f.stream) == (file, stream) && !f.closed)
@@ -885,21 +945,34 @@ fn connect_outputs(
                 )));
             }
         };
-        let converter = match kind {
+        let (converter, converted) = match kind {
             Kind::Video => {
                 if job.video.is_none() {
                     return Err(no_match("[v]"));
                 }
-                graph.filter("format", &[("pix_fmts", "yuv420p".to_string())])?
+                // encoders of yuv420p refuse odd sizes, so a last column or row goes
+                let even = graph.filter(
+                    "crop",
+                    &[
+                        ("w", "trunc(iw/2)*2".to_string()),
+                        ("h", "trunc(ih/2)*2".to_string()),
+                        ("x", "0".to_string()),
+                        ("y", "0".to_string()),
+                    ],
+                )?;
+                let format = graph.filter("format", &[("pix_fmts", "yuv420p".to_string())])?;
+                graph.link(even, 0, format, 0)?;
+                (even, format)
             }
             Kind::Audio => {
                 let codec = mux::find_encoder(&job.audio.name)?;
-                graph.filter("aformat", &mux::audio_format(codec))?
+                let format = graph.filter("aformat", &mux::audio_format(codec))?;
+                (format, format)
             }
         };
         graph.link(pad.filter, pad.pad, converter, 0)?;
         let filter = graph.sink(kind)?;
-        graph.link(converter, 0, filter, 0)?;
+        graph.link(converted, 0, filter, 0)?;
         // without a graph of the caller's, each output is one stream of the recording
         let from = first
             .filter(|_| matches!(job.filters, Filters::Direct { .. }))

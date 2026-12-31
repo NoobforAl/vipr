@@ -717,6 +717,43 @@ mod tests {
         );
     }
 
+    /// Encoders of `yuv420p` refuse odd sizes, which screen captures often have.
+    #[test]
+    fn a_recording_of_odd_size_is_exported_at_an_even_one() {
+        let dir = std::env::temp_dir().join(format!("vipr-odd-export-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (width, height, resolution) in [
+            (1279_usize, 720_usize, Resolution::Original),
+            (640, 361, Resolution::P480),
+        ] {
+            // a raw clip: no encoder makes a video of such a size
+            let source = dir.join(format!("{width}x{height}.y4m"));
+            let mut raw = format!("YUV4MPEG2 W{width} H{height} F30:1 C420jpeg\n").into_bytes();
+            for _ in 0..3 {
+                raw.extend_from_slice(b"FRAME\n");
+                let pixels = width * height + 2 * width.div_ceil(2) * height.div_ceil(2);
+                raw.resize(raw.len() + pixels, 128);
+            }
+            std::fs::write(&source, raw).unwrap();
+            let options = ExportOptions {
+                encoder: Encoder::Cpu,
+                resolution,
+                ..ExportOptions::default()
+            };
+            let out = dir.join(format!("{width}x{height}.mp4"));
+            let video = options.video_attempts().remove(0);
+            let job = options.job(&source, None, (0.1, &[]), video, &out);
+            media::run_job_with(&media::Job::Export(job), &media::Cancel::new(), &mut |_| {})
+                .unwrap_or_else(|e| panic!("{width}x{height}: {e}"));
+            let made = media::probe(&out).unwrap();
+            assert_eq!(
+                (made.width, made.height),
+                (width as u32 & !1, height as u32 & !1)
+            );
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn av1_is_not_offered_for_mov() {
         assert!(!Container::Mov.codecs().contains(&Codec::Av1));

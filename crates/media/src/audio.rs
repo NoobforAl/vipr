@@ -3,7 +3,9 @@
 use std::path::Path;
 
 use engine::audio::TARGET_RATE;
+use ffmpeg_next::ffi;
 
+use crate::ff::{Input, seconds};
 use crate::{AudioReader, Cancel, Error};
 
 /// Can FFmpeg decode sound from this file? Opens it and decodes the start of the first audio track, so a file
@@ -30,7 +32,12 @@ pub fn decode_to_mono_16k(path: &Path, cancel: &Cancel) -> engine::Result<Vec<f3
         return Err(cancelled());
     }
     let native = match built_in {
-        Ok(samples) => return Ok(samples),
+        Ok(mut samples) => {
+            // the built-in decoders give the track's own samples; times are counted from the recording's start
+            let silence = late_start(path, cancel);
+            samples.splice(0..0, std::iter::repeat_n(0.0, silence));
+            return Ok(samples);
+        }
         // a missing file is not a format problem
         Err(e @ engine::Error::Io { .. }) => return Err(e),
         Err(e) => e,
@@ -42,6 +49,28 @@ pub fn decode_to_mono_16k(path: &Path, cancel: &Cancel) -> engine::Result<Vec<f3
             "{}: ffmpeg could not read this file ({e}) (the built-in decoders said: {native})",
             path.display()
         ))),
+    }
+}
+
+/// How many 16 kHz samples after the recording starts its first audio track does. 0 when FFmpeg can't tell.
+fn late_start(path: &Path, cancel: &Cancel) -> usize {
+    let Ok(input) = Input::open(path, cancel) else {
+        return 0;
+    };
+    let Some(&index) = input.audio_streams().first() else {
+        return 0;
+    };
+    let stream = input.stream(index);
+    if stream.start_time == ffi::AV_NOPTS_VALUE {
+        return 0;
+    }
+    let late = seconds(stream.start_time, stream.time_base)
+        - input.start_time() as f64 / f64::from(ffi::AV_TIME_BASE);
+    // less than a few milliseconds is rounding, more than an hour a broken clock
+    if (0.005..3600.0).contains(&late) {
+        (late * f64::from(TARGET_RATE)).round() as usize
+    } else {
+        0
     }
 }
 

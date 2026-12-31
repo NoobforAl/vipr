@@ -56,10 +56,18 @@ pub fn preview_frame(media: &Path, at: f64, ass_file: &Path, width: u32) -> Resu
     };
 
     let info = source.input.stream(stream);
-    let mut extras: Vec<Extra> = graph::rotation(graph::matrix(&frame, info));
-    extras.push(("subtitles", vec![("filename", subtitles.to_string())]));
-    let mut graph = Graph::new()?;
     let shape = Shape::of(&frame, Kind::Video, info.avg_frame_rate);
+    let mut extras: Vec<Extra> = graph::square_pixels(&shape);
+    extras.extend(graph::rotation(graph::matrix(&frame, info)));
+    extras.push(("subtitles", vec![("filename", subtitles.to_string())]));
+    let mut frame = frame;
+    graph::drop_matrix(&mut frame);
+    // a picture that only starts later stands in for the gap before it, with the words of the time asked for
+    let wanted = rescale(at_micros, MICROS, frame.time_base);
+    if frame.pts > wanted + frame.duration.max(1) {
+        frame.pts = wanted;
+    }
+    let mut graph = Graph::new()?;
     let (from, to) = graph.linear(
         &shape,
         frame.time_base,

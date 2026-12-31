@@ -388,12 +388,38 @@ impl Graph {
     /// Add a graph written as for `-vf` or `-filter_complex`, and give back what is left to connect:
     /// `(inputs, outputs)`.
     pub(crate) fn parse(&mut self, description: &str) -> Result<(Vec<Pad>, Vec<Pad>)> {
+        self.parse_for(description, None)
+    }
+
+    /// [`Graph::parse`] for a picture whose pixels are not square and which shows as `shown` (width, height). The
+    /// filters that draw subtitles are told that size, as their `original_size`: they take the pixels of their
+    /// input for square otherwise, and draw the words stretched.
+    pub(crate) fn parse_for(
+        &mut self,
+        description: &str,
+        shown: Option<(c_int, c_int)>,
+    ) -> Result<(Vec<Pad>, Vec<Pad>)> {
         let text = ff::cstring(description)?;
+        let size = shown
+            .map(|(width, height)| ff::cstring(&format!("{width}x{height}")))
+            .transpose()?;
         let (mut inputs, mut outputs) = (ptr::null_mut(), ptr::null_mut());
         // SAFETY: the lists are walked and then freed here
         unsafe {
-            let code =
-                ffi::avfilter_graph_parse2(self.ptr, text.as_ptr(), &mut inputs, &mut outputs);
+            // the steps of `avfilter_graph_parse2`, with a stop to add options before the filters start
+            let mut segment = ptr::null_mut();
+            let mut code =
+                ffi::avfilter_graph_segment_parse(self.ptr, text.as_ptr(), 0, &mut segment);
+            if code >= 0 {
+                code = ffi::avfilter_graph_segment_create_filters(segment, 0);
+            }
+            if code >= 0 {
+                if let Some(size) = &size {
+                    draw_for(&*segment, size);
+                }
+                code = ffi::avfilter_graph_segment_apply(segment, 0, &mut inputs, &mut outputs);
+            }
+            ffi::avfilter_graph_segment_free(&mut segment);
             let collect = |mut at: *mut ffi::AVFilterInOut| {
                 let mut pads = Vec::new();
                 while !at.is_null() {
@@ -521,6 +547,76 @@ impl Graph {
             c => {
                 ff::check(c, "Error while filtering")?;
                 Ok(Pull::Frame)
+            }
+        }
+    }
+}
+
+/// Forget a frame's display matrix, once [`rotation`] has been asked to turn the pixels. Left on the frame, it
+/// goes on to the output (the PNG encoder writes it as an orientation tag) and the picture is turned again.
+pub(crate) fn drop_matrix(frame: &mut Frame) {
+    // SAFETY: our own frame; its side data list is not shared with other references
+    unsafe {
+        ffi::av_frame_remove_side_data(
+            frame.as_ptr(),
+            ffi::AVFrameSideDataType::AV_FRAME_DATA_DISPLAYMATRIX,
+        );
+    }
+}
+
+/// How wide a picture of `width` pixels of shape `sar` shows with square ones. A shape that is unknown, or so
+/// far from square that the file must be wrong, counts as square.
+pub(crate) fn display_width(width: c_int, sar: ffi::AVRational) -> c_int {
+    let ratio = f64::from(sar.num) / f64::from(sar.den);
+    if sar.num > 0 && sar.den > 0 && (0.1..=10.0).contains(&ratio) {
+        ((f64::from(width) * ratio).round() as c_int).max(1)
+    } else {
+        width
+    }
+}
+
+/// What makes the pixels square, to go before [`rotation`]. Nothing after it then has to know about their shape:
+/// scaling, fitting into a joined picture and drawn subtitles all come out in proportion.
+pub(crate) fn square_pixels(shape: &Shape) -> Vec<Extra> {
+    let Shape::Video { width, sar, .. } = shape else {
+        return Vec::new();
+    };
+    let wide = display_width(*width, *sar);
+    if wide == *width {
+        return Vec::new();
+    }
+    vec![
+        (
+            "scale",
+            vec![("w", wide.to_string()), ("h", "ih".to_string())],
+        ),
+        ("setsar", vec![("sar", "1".to_string())]),
+    ]
+}
+
+/// Give every `subtitles` and `ass` filter of a parsed graph `original_size`, unless it says one itself.
+///
+/// # Safety
+/// `segment` is a parsed graph whose filters are made but not yet initialized.
+unsafe fn draw_for(segment: &ffi::AVFilterGraphSegment, size: &CStr) {
+    // SAFETY: the tables are as long as their counts say
+    unsafe {
+        for c in 0..segment.nb_chains {
+            let chain = &**segment.chains.add(c);
+            for f in 0..chain.nb_filters {
+                let filter = &mut **chain.filters.add(f);
+                if filter.filter.is_null() {
+                    continue;
+                }
+                let name = ff::string((*(*filter.filter).filter).name);
+                if matches!(name.as_deref(), Some("subtitles" | "ass")) {
+                    ffi::av_dict_set(
+                        &mut filter.opts,
+                        c"original_size".as_ptr(),
+                        size.as_ptr(),
+                        ffi::AV_DICT_DONT_OVERWRITE as c_int,
+                    );
+                }
             }
         }
     }

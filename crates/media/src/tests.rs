@@ -7,7 +7,9 @@ use std::ptr;
 use ffmpeg_next::ffi;
 
 use crate::ff::{self, Dict, Input, Packet};
+use crate::graph;
 use crate::mux::Muxer;
+use crate::source::{Event, Source};
 use crate::*;
 
 // ------------------------------------------------------------------------- helpers
@@ -34,6 +36,9 @@ impl Drop for Folder {
         let _ = std::fs::remove_dir_all(&self.0);
     }
 }
+
+/// Held while a test changes the folder it runs in, which every thread shares.
+static FOLDER_CHANGE: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 fn x264() -> EncoderSettings {
     EncoderSettings::new("libx264")
@@ -515,9 +520,11 @@ fn avi_flv_and_ts_are_read_played_and_transcribed() {
 
         let shown = frames(&path, 0.0, format(160, 90));
         near(shown.len() as f64, 90.0, 2.0);
-        // a seek lands on the same picture, also in containers without an index
+        // a seek lands on the same picture, also in containers without an index. It takes the first one not before
+        // the time, as `-ss` does: the next one, where the pictures start over half a frame after the sound
         let at = first_frame(&path, 2.0, format(160, 90));
-        let off = difference(&at, &shown[60]);
+        let next = usize::from(starts(&path)[0] * 30.0 > 0.5);
+        let off = difference(&at, &shown[60 + next]);
         assert!(off < 2.0, "{name}: {off}");
         near(
             samples(&path, 2.0, 48_000, 2).len() as f64 / 96_000.0,
@@ -1165,9 +1172,11 @@ fn burned_in_subtitles_change_the_picture_at_their_time() {
         });
         let file = dir.path("job.json");
         std::fs::write(&file, serde_json::to_vec(&job).unwrap()).unwrap();
+        let changing = FOLDER_CHANGE.lock().unwrap();
         std::env::set_current_dir(&dir.0).unwrap();
         let code = run_job_file(&file);
         std::env::set_current_dir(&back).unwrap();
+        drop(changing);
         assert_eq!(code, 0, "{name}");
         let shown = frames(&out, 0.0, format(320, 180));
         let lit = |t: f64| {
@@ -1447,3 +1456,481 @@ const _: fn() = || {
     send::<AudioReader>();
     send::<Cancel>();
 };
+
+// ------------------------------------------------------------------- odd shapes and late starts
+
+/// A raw clip of any size and pixel shape, which no encoder of ours would make.
+fn y4m(out: &Path, width: usize, height: usize, pixel: (u32, u32), frames: usize) {
+    let mut bytes = format!(
+        "YUV4MPEG2 W{width} H{height} F30:1 Ip A{}:{} C420jpeg\n",
+        pixel.0, pixel.1
+    )
+    .into_bytes();
+    let chroma = width.div_ceil(2) * height.div_ceil(2);
+    for _ in 0..frames {
+        bytes.extend_from_slice(b"FRAME\n");
+        bytes.extend((0..width * height).map(|i| (i % 200) as u8 + 30));
+        bytes.extend(std::iter::repeat_n(128, chroma * 2));
+    }
+    std::fs::write(out, bytes).unwrap();
+}
+
+/// A whole recording, exported as it is or through `filters`.
+fn convert(input: &Path, out: &Path, format: &str, video: Option<&[&str]>, filters: Filters) {
+    let audio = match format {
+        "wav" => EncoderSettings::new("pcm_s16le"),
+        "webm" => EncoderSettings::new("libopus"),
+        _ => aac(),
+    };
+    export(Export {
+        inputs: vec![input.to_path_buf()],
+        filters,
+        video: video.map(|v| EncoderSettings::from_args(v).unwrap()),
+        audio,
+        subtitles: None,
+        format: format.into(),
+        output: out.to_path_buf(),
+    })
+    .unwrap_or_else(|e| panic!("making {}: {e}", out.display()));
+}
+
+fn whole() -> Filters {
+    Filters::Direct {
+        video: None,
+        audio: AudioTracks::All,
+    }
+}
+
+const X264: &[&str] = &["-c:v", "libx264", "-preset", "ultrafast", "-crf", "20"];
+
+/// Whether the first picture, or its stream, still says to turn it.
+fn says_to_turn(path: &Path) -> bool {
+    let mut source = Source::open_at(path, 0.0, &Cancel::new(), |input| {
+        Ok(vec![input.video_streams()[0]])
+    })
+    .unwrap();
+    let stream = source.input.video_streams()[0];
+    loop {
+        match source.next().unwrap() {
+            Some(Event::Frame(_, frame)) => {
+                return graph::matrix(&frame, source.input.stream(stream)).is_some();
+            }
+            Some(Event::End(_)) => {}
+            None => panic!("no picture in {}", path.display()),
+        }
+    }
+}
+
+#[test]
+fn a_turned_picture_is_not_turned_a_second_time() {
+    let dir = Folder::new("twice");
+    let flat = dir.path("flat.mp4");
+    black(&flat, 1.0);
+    let turned = dir.path("turned.mp4");
+    let change = Change {
+        turn: Some(90.0),
+        ..Change::default()
+    };
+    remux(&flat, &turned, "mp4", change);
+    assert!(says_to_turn(&turned));
+
+    // the pixels are turned, so nothing may ask a viewer to do it again
+    let subs = dir.path("s.ass");
+    std::fs::write(&subs, ass("UP", "0:00:00.00", "0:00:01.00")).unwrap();
+    let still = preview_frame(&turned, 0.5, &subs, 180).unwrap();
+    assert!(
+        !still.windows(4).any(|w| w == b"eXIf"),
+        "the PNG carries an orientation tag"
+    );
+
+    let vp9: &[&str] = &["-c:v", "libvpx-vp9", "-b:v", "200k"];
+    let x265: &[&str] = &["-c:v", "libx265", "-preset", "ultrafast"];
+    let av1: &[&str] = &["-c:v", "libsvtav1", "-preset", "12"];
+    for (name, format, video) in [
+        ("x264.mp4", "mp4", X264),
+        ("x265.mp4", "mp4", x265),
+        ("av1.mkv", "matroska", av1),
+        ("vp9.webm", "webm", vp9),
+    ] {
+        let out = dir.path(name);
+        convert(&turned, &out, format, Some(video), whole());
+        assert!(!says_to_turn(&out), "{name} still says to turn");
+    }
+    // the graphics card's encoders too, where this machine can open them
+    for name in ["h264_nvenc", "hevc_nvenc"] {
+        let out = dir.path(&format!("{name}.mp4"));
+        let made = export(Export {
+            inputs: vec![turned.clone()],
+            filters: whole(),
+            video: Some(EncoderSettings::new(name)),
+            audio: aac(),
+            subtitles: None,
+            format: "mp4".into(),
+            output: out.clone(),
+        });
+        if made.is_ok() {
+            println!("{name} checked");
+            assert!(!says_to_turn(&out), "{name} still says to turn");
+        }
+    }
+}
+
+#[test]
+fn odd_sizes_are_made_even_for_the_encoder() {
+    let dir = Folder::new("odd");
+    let odd = dir.path("odd.y4m");
+    y4m(&odd, 641, 361, (1, 1), 30);
+    let x265: &[&str] = &["-c:v", "libx265", "-preset", "ultrafast"];
+    for (name, video) in [("x264.mp4", X264), ("x265.mp4", x265)] {
+        let out = dir.path(name);
+        convert(&odd, &out, "mp4", Some(video), whole());
+        let got = probe(&out).unwrap();
+        assert_eq!((got.width, got.height), (640, 360), "{name}");
+    }
+    let out = dir.path("cut.mp4");
+    let cuts = Filters::Cuts {
+        video: Some("null".into()),
+        parts: vec![(0.0, Some(0.5)), (0.7, None)],
+    };
+    convert(&odd, &out, "mp4", Some(X264), cuts);
+    assert_eq!(probe(&out).unwrap().width, 640);
+}
+
+#[test]
+fn pixels_that_are_not_square_keep_their_shape() {
+    let dir = Folder::new("anamorphic");
+    let graph = "testsrc2=size=720x576:rate=30:duration=1,setsar=64/45[v];\
+                 sine=sample_rate=48000:duration=1[a]";
+    let wide = dir.path("wide.mp4");
+    generate(&wide, "mp4", Some(x264()), aac(), graph);
+    let got = probe(&wide).unwrap();
+    assert_eq!((got.width, got.height), (1024, 576));
+
+    let turned = dir.path("turned.mp4");
+    let change = Change {
+        turn: Some(90.0),
+        ..Change::default()
+    };
+    remux(&wide, &turned, "mp4", change);
+    let got = probe(&turned).unwrap();
+    assert_eq!((got.width, got.height), (576, 1024));
+
+    let subs = dir.path("s.ass");
+    std::fs::write(&subs, ass("WIDE", "0:00:00.00", "0:00:01.00")).unwrap();
+    for (source, size) in [(&wide, (640, 360)), (&turned, (640, 1138))] {
+        let still = Picture::from_png(&preview_frame(source, 0.5, &subs, 640).unwrap());
+        assert_eq!((still.width, still.height), size);
+    }
+
+    // one recording keeps the pixels it is stored as, and says what shape they are
+    let vp9: &[&str] = &["-c:v", "libvpx-vp9", "-b:v", "200k"];
+    let cuts = || Filters::Cuts {
+        video: None,
+        parts: vec![(0.0, Some(0.4)), (0.6, None)],
+    };
+    let limited = || Filters::Direct {
+        video: Some("scale=-2:'min(ih,480)'".into()),
+        audio: AudioTracks::All,
+    };
+    for (source, name, container, video, filters, kept, shown) in [
+        (
+            &wide,
+            "wide.mp4",
+            "mp4",
+            X264,
+            whole(),
+            (720, 576, 64, 45),
+            (1024, 576),
+        ),
+        (
+            &wide,
+            "wide.mov",
+            "mov",
+            X264,
+            whole(),
+            (720, 576, 64, 45),
+            (1024, 576),
+        ),
+        (
+            &wide,
+            "wide.mkv",
+            "matroska",
+            X264,
+            whole(),
+            (720, 576, 64, 45),
+            (1024, 576),
+        ),
+        (
+            &wide,
+            "wide.webm",
+            "webm",
+            vp9,
+            whole(),
+            (720, 576, 64, 45),
+            (1024, 576),
+        ),
+        (
+            &wide,
+            "cut.mp4",
+            "mp4",
+            X264,
+            cuts(),
+            (720, 576, 64, 45),
+            (1024, 576),
+        ),
+        (
+            &wide,
+            "480.mp4",
+            "mp4",
+            X264,
+            limited(),
+            (600, 480, 64, 45),
+            (853, 480),
+        ),
+        (
+            &turned,
+            "turned.mp4",
+            "mp4",
+            X264,
+            whole(),
+            (576, 720, 45, 64),
+            (405, 720),
+        ),
+    ] {
+        let out = dir.path(&format!("out {name}"));
+        convert(source, &out, container, Some(video), filters);
+        assert_eq!(stored(&out), kept, "{name}");
+        let got = probe(&out).unwrap();
+        assert_eq!((got.width, got.height), shown, "{name}");
+    }
+
+    // fitted into a joined picture of the same proportions, it leaves no bars
+    let joined = dir.path("joined.mp4");
+    let fit = "[0:v:0]scale=640:360:force_original_aspect_ratio=decrease,\
+               pad=640:360:(ow-iw)/2:(oh-ih)/2,setsar=1[v];[0:a:0]anull[a]";
+    convert(
+        &wide,
+        &joined,
+        "mp4",
+        Some(X264),
+        Filters::Complex(fit.into()),
+    );
+    let shown = first_frame(&joined, 0.0, format(640, 360));
+    let edge = brightness(&shown, 640, 0..24, 0..360);
+    assert!(edge > 40.0, "there is a bar at the side: {edge}");
+}
+
+/// Where each stream of a file starts, seconds.
+fn starts(path: &Path) -> Vec<f64> {
+    let input = Input::open(path, &Cancel::new()).unwrap();
+    (0..input.len())
+        .map(|i| ff::seconds(input.stream(i).start_time, input.stream(i).time_base))
+        .collect()
+}
+
+/// When 16 kHz mono sound is first heard, seconds.
+fn heard(samples: &[f32]) -> f64 {
+    let first = samples.iter().position(|s| s.abs() > 0.02);
+    first.expect("only silence") as f64 / 16_000.0
+}
+
+#[test]
+fn sound_that_starts_late_stays_where_it_is() {
+    let dir = Folder::new("late sound");
+    let graph = "testsrc2=size=320x180:rate=30:duration=3[v];\
+                 sine=sample_rate=48000:duration=2,asetpts=PTS+1/TB[a]";
+    for (name, format) in [
+        ("late.mp4", "mp4"),
+        ("late.mkv", "matroska"),
+        ("late.ts", "mpegts"),
+    ] {
+        let late = dir.path(name);
+        generate(&late, format, Some(x264()), aac(), graph);
+        let at = starts(&late);
+        near(at[1] - at[0], 1.0, 0.1);
+
+        // playback, from the start and from inside the gap
+        let played = samples(&late, 0.0, 16_000, 1);
+        near(heard(&played), 1.0, 0.1);
+        near(played.len() as f64 / 16_000.0, 3.0, 0.1);
+        near(heard(&samples(&late, 0.5, 16_000, 1)), 0.5, 0.1);
+
+        // for speech recognition, whichever decoder reads it
+        let speech = decode_to_mono_16k(&late, &Cancel::new()).unwrap();
+        near(heard(&speech), 1.0, 0.1);
+        near(speech.len() as f64 / 16_000.0, 3.0, 0.1);
+
+        // a sound file has no times of its own to keep the gap in
+        let wav = dir.path(&format!("{name}.wav"));
+        convert(&late, &wav, "wav", None, whole());
+        near(heard(&samples(&wav, 0.0, 16_000, 1)), 1.0, 0.1);
+
+        // every kept part restarts its clock, so the gap has to be in the sound
+        let cut = dir.path(&format!("{name} cut.mp4"));
+        let cuts = Filters::Cuts {
+            video: None,
+            parts: vec![(0.0, Some(1.5)), (2.0, None)],
+        };
+        convert(&late, &cut, "mp4", Some(X264), cuts);
+        let kept = samples(&cut, 0.0, 16_000, 1);
+        near(heard(&kept), 1.0, 0.1);
+        near(kept.len() as f64 / 16_000.0, 2.5, 0.15);
+    }
+}
+
+#[test]
+fn a_picture_that_starts_late_stays_in_step() {
+    let dir = Folder::new("late picture");
+    // white from a quarter of a second into the picture, which is 1.25 s into the file
+    let graph = "color=c=black:size=320x180:rate=30:duration=2,\
+                 drawbox=w=160:h=90:color=white:t=fill:enable='gte(t,0.25)',setpts=PTS+1/TB[v];\
+                 sine=sample_rate=48000:duration=3[a]";
+    for (name, format_name) in [("late.mp4", "mp4"), ("late.mkv", "matroska")] {
+        let late = dir.path(name);
+        generate(&late, format_name, Some(x264()), aac(), graph);
+        let at = starts(&late);
+        near(at[0] - at[1], 1.0, 0.1);
+
+        // frame n belongs at n / fps
+        near(frames(&late, 0.0, format(320, 180)).len() as f64, 90.0, 2.0);
+        near(frames(&late, 0.5, format(320, 180)).len() as f64, 75.0, 2.0);
+
+        let cut = dir.path(&format!("{name} cut.mp4"));
+        let cuts = Filters::Cuts {
+            video: None,
+            parts: vec![(0.0, Some(1.5)), (2.0, None)],
+        };
+        convert(&late, &cut, "mp4", Some(X264), cuts);
+        let kept = frames(&cut, 0.0, format(320, 180));
+        near(kept.len() as f64, 75.0, 2.0);
+        let mark = |n: usize| brightness(&kept[n], 320, 0..160, 0..90);
+        assert!(mark(25) < 60.0, "{name}: the mark came early: {}", mark(25));
+        assert!(mark(42) > 180.0, "{name}: no mark: {}", mark(42));
+
+        // a still from before the first picture shows the words of that moment
+        let subs = dir.path("s.ass");
+        std::fs::write(&subs, ass("EARLY", "0:00:00.00", "0:00:00.50")).unwrap();
+        let still = Picture::from_png(&preview_frame(&late, 0.2, &subs, 320).unwrap());
+        assert!(still.bright() > 500, "{}", still.bright());
+    }
+}
+
+/// The first picture stream as stored: `(width, height, pixel width, pixel height)`.
+fn stored(path: &Path) -> (i32, i32, i32, i32) {
+    let input = Input::open(path, &Cancel::new()).unwrap();
+    let stream = input.stream(input.video_streams()[0]);
+    // SAFETY: every stream has parameters
+    let par = unsafe { &*stream.codecpar };
+    let sar = match stream.sample_aspect_ratio {
+        r if r.num > 0 => r,
+        _ => par.sample_aspect_ratio,
+    };
+    (par.width, par.height, sar.num, sar.den)
+}
+
+/// Where the white is, as fractions of the picture: `[left, right, top, bottom]`. Fractions of the stored picture
+/// are fractions of the shown one too, whatever shape the pixels are.
+fn lit_box(luma: &[u8], width: usize, height: usize) -> [f64; 4] {
+    let mut found = [width, 0, height, 0];
+    for (i, _) in luma[..width * height]
+        .iter()
+        .enumerate()
+        .filter(|p| *p.1 > 150)
+    {
+        let (x, y) = (i % width, i / width);
+        found = [
+            found[0].min(x),
+            found[1].max(x + 1),
+            found[2].min(y),
+            found[3].max(y + 1),
+        ];
+    }
+    assert!(found[1] > 0, "nothing was drawn");
+    let (w, h) = (width as f64, height as f64);
+    [
+        found[0] as f64 / w,
+        found[1] as f64 / w,
+        found[2] as f64 / h,
+        found[3] as f64 / h,
+    ]
+}
+
+#[test]
+fn burned_in_words_keep_their_shape_on_pixels_that_are_not_square() {
+    let dir = Folder::new("burn shape");
+    std::fs::write(
+        dir.path("words.ass"),
+        ass("WIDE WORDS", "0:00:00.00", "0:00:01.00"),
+    )
+    .unwrap();
+    let black = |name: &str, size: &str, sar: &str| {
+        let graph = format!(
+            "color=c=black:size={size}:rate=30:duration=1,setsar={sar}[v];\
+             sine=sample_rate=48000:duration=1[a]"
+        );
+        let path = dir.path(name);
+        generate(&path, "mp4", Some(x264()), aac(), &graph);
+        path
+    };
+    // the same export as the app's: the filter names the file in the folder the job runs in
+    let burn = |source: &Path, name: &str, chain: &str, cut: bool| {
+        let out = dir.path(name);
+        let video = Some(format!("subtitles=words.ass{chain}"));
+        let filters = if cut {
+            Filters::Cuts {
+                video,
+                parts: vec![(0.0, Some(0.4)), (0.6, None)],
+            }
+        } else {
+            Filters::Direct {
+                video,
+                audio: AudioTracks::All,
+            }
+        };
+        let changing = FOLDER_CHANGE.lock().unwrap();
+        let back = std::env::current_dir().unwrap();
+        std::env::set_current_dir(&dir.0).unwrap();
+        convert(source, &out, "mp4", Some(X264), filters);
+        std::env::set_current_dir(back).unwrap();
+        drop(changing);
+        let (w, h, ..) = stored(&out);
+        let picture = first_frame(&out, 0.1, format(w as u32, h as u32));
+        lit_box(&picture, w as usize, h as usize)
+    };
+    let close = |got: [f64; 4], want: [f64; 4], what: &str| {
+        let off = got.iter().zip(want).any(|(g, w)| (g - w).abs() > 0.02);
+        assert!(
+            !off,
+            "{what}: drawn at {got:.3?}, square pixels give {want:.3?}"
+        );
+    };
+
+    let wide = black("wide.mp4", "720x576", "64/45");
+    let square = black("square.mp4", "1024x576", "1");
+    let want = burn(&square, "square out.mp4", "", false);
+    close(burn(&wide, "whole.mp4", "", false), want, "whole");
+    close(burn(&wide, "cut.mp4", "", true), want, "cut");
+    let limit = ",scale=-2:'min(ih,480)'";
+    close(burn(&wide, "480.mp4", limit, false), want, "limited to 480");
+
+    // turned, the pixels are tall instead
+    let turned = dir.path("turned.mp4");
+    let change = Change {
+        turn: Some(90.0),
+        ..Change::default()
+    };
+    remux(&wide, &turned, "mp4", change);
+    let tall = black("tall.mp4", "576x1024", "1");
+    let want_tall = burn(&tall, "tall out.mp4", "", false);
+    close(
+        burn(&turned, "turned out.mp4", "", false),
+        want_tall,
+        "turned",
+    );
+
+    // and the preview shows the same
+    let still =
+        Picture::from_png(&preview_frame(&wide, 0.1, &dir.path("words.ass"), 1024).unwrap());
+    let luma: Vec<u8> = still.rgb.as_chunks::<3>().0.iter().map(|p| p[1]).collect();
+    close(lit_box(&luma, still.width, still.height), want, "preview");
+}
