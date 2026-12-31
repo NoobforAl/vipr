@@ -481,7 +481,7 @@ fn check_name(name: &str) -> Result<(), String> {
 
 /// Models made only for translation, known by file name when the registry doesn't list them. None can
 /// clean up, find chapters or compare; for translation see [`translate_model`].
-const TRANSLATE_ONLY_FILES: [&str; 3] = ["translategemma", "hunyuan-mt", "seed-x"];
+const TRANSLATE_ONLY_FILES: [&str; 4] = ["translategemma", "hy-mt", "hunyuan-mt", "seed-x"];
 
 /// The registry id of a model, or the reason it can't be used for this work.
 fn model_id(model: &Path, registry: Option<&Registry>) -> Result<String, String> {
@@ -503,8 +503,8 @@ fn model_id(model: &Path, registry: Option<&Registry>) -> Result<String, String>
 }
 
 /// The registry id of the model a translation runs on and how it is prompted, or why it can't
-/// translate. TranslateGemma has a fixed prompt of its own that ViPr knows; the other translation-only
-/// models (Hunyuan-MT, Seed-X) need formats it doesn't have yet.
+/// translate. TranslateGemma and Hy-MT3 have fixed prompts of their own that ViPr knows; the other
+/// translation-only models (Seed-X, the older Hunyuan-MT) need formats it doesn't have.
 fn translate_model(
     model: &Path,
     registry: Option<&Registry>,
@@ -517,6 +517,7 @@ fn translate_model(
     let style = match entry {
         Some(m) => m.prompt_style(),
         None if file.to_lowercase().contains("translategemma") => Some(PromptStyle::TranslateGemma),
+        None if file.to_lowercase().contains("hy-mt3") => Some(PromptStyle::HyMt),
         None => Some(PromptStyle::Chat),
     };
     let refused = || {
@@ -526,10 +527,9 @@ fn translate_model(
         )
     };
     match style {
-        Some(PromptStyle::TranslateGemma) => Ok((
-            entry.map_or_else(|| file.clone(), |m| m.id.clone()),
-            PromptStyle::TranslateGemma,
-        )),
+        Some(own @ (PromptStyle::TranslateGemma | PromptStyle::HyMt)) => {
+            Ok((entry.map_or_else(|| file.clone(), |m| m.id.clone()), own))
+        }
         Some(PromptStyle::Chat) => model_id(model, registry)
             .map(|id| (id, PromptStyle::Chat))
             .map_err(|_| refused()),
@@ -1687,20 +1687,22 @@ mod tests {
             } else if m.has_role(Role::Translate) {
                 refused += 1;
                 assert!(result.is_err(), "{}", m.id);
-                // of the translation-only models, only TranslateGemma's prompt format is known
-                let gemma = m.id.starts_with("translategemma");
-                assert_eq!(
-                    translating.ok().map(|(_, style)| style),
-                    gemma.then_some(PromptStyle::TranslateGemma),
-                    "{}",
-                    m.id
-                );
+                // of the translation-only models, Seed-X's prompt format is not known
+                let style = if m.id.starts_with("translategemma") {
+                    Some(PromptStyle::TranslateGemma)
+                } else if m.id.starts_with("hy-mt3") {
+                    Some(PromptStyle::HyMt)
+                } else {
+                    None
+                };
+                assert_eq!(translating.ok().map(|(_, style)| style), style, "{}", m.id);
             }
         }
         assert!(refused >= 3, "the registry should list these models");
         // the same files outside the registry, or with no registry at all
         for name in [
             "TranslateGemma-4b.gguf",
+            "Hy-MT3-7B-Q8_0.gguf",
             "Hunyuan-MT-7B-Q4.gguf",
             "Seed-X-Instruct.gguf",
         ] {
@@ -1709,6 +1711,10 @@ mod tests {
         assert_eq!(
             translate_model(Path::new("TranslateGemma-4b.gguf"), None),
             Ok(("TranslateGemma-4b.gguf".into(), PromptStyle::TranslateGemma))
+        );
+        assert_eq!(
+            translate_model(Path::new("Hy-MT3-7B-Q8_0.gguf"), None),
+            Ok(("Hy-MT3-7B-Q8_0.gguf".into(), PromptStyle::HyMt))
         );
         assert!(translate_model(Path::new("Hunyuan-MT-7B-Q4.gguf"), None).is_err());
         assert_eq!(

@@ -1,4 +1,5 @@
-//! `Chat` implementation on llama.cpp (llama-cpp-2). Greedy decoding, the model's own chat template.
+//! `Chat` implementation on llama.cpp (llama-cpp-2). Greedy decoding, the model's own chat template, or a
+//! [`TurnFormat`] where llama.cpp would get it wrong.
 
 use std::num::NonZeroU32;
 use std::path::Path;
@@ -13,6 +14,7 @@ use llama_cpp_2::model::{LlamaChatMessage, LlamaModel};
 use llama_cpp_2::sampling::LlamaSampler;
 
 use crate::refine::Chat;
+use crate::turns::TurnFormat;
 
 pub fn init_backend() -> Result<LlamaBackend> {
     let mut backend = LlamaBackend::init().context("initialising llama.cpp")?;
@@ -32,6 +34,8 @@ pub struct LlamaChat<'m> {
     ctx: LlamaContext<'m>,
     /// `None` for a model without one, which can then only take [`Chat::complete_raw`].
     template: Option<llama_cpp_2::model::LlamaChatTemplate>,
+    /// Used instead of `template` when set.
+    turns: Option<TurnFormat>,
     n_ctx: u32,
 }
 
@@ -61,10 +65,15 @@ impl<'m> LlamaChat<'m> {
             .new_context(backend, params)
             .map_err(|e| anyhow!("creating llama context: {e}"))?;
         let template = model.chat_template(None).ok();
+        let turns = template
+            .as_ref()
+            .and_then(|t| t.to_str().ok())
+            .and_then(TurnFormat::detect);
         Ok(LlamaChat {
             model,
             ctx,
             template,
+            turns,
             n_ctx,
         })
     }
@@ -74,7 +83,11 @@ impl LlamaChat<'_> {
     /// Greedy decoding of `prompt`, which is already in the model's turn format.
     fn generate(&mut self, prompt: &str, max_new_tokens: usize) -> Result<String> {
         let vocab = self.model.vocab();
-        let tokens = vocab.tokenize(prompt.as_bytes(), vocab.should_add_bos(), true);
+        let mut tokens = vocab.tokenize(prompt.as_bytes(), vocab.should_add_bos(), true);
+        // a written-out turn may carry the start marker the tokenizer also adds
+        if tokens.len() > 1 && tokens[0] == vocab.bos() && tokens[1] == vocab.bos() {
+            tokens.remove(0);
+        }
         if tokens.is_empty() {
             return Err(anyhow!("empty prompt"));
         }
@@ -120,10 +133,13 @@ impl LlamaChat<'_> {
 
 impl Chat for LlamaChat<'_> {
     fn complete(&mut self, system: &str, user: &str, max_new_tokens: usize) -> Result<String> {
-        let messages = vec![
-            LlamaChatMessage::new("system".into(), system.into())?,
-            LlamaChatMessage::new("user".into(), user.into())?,
-        ];
+        if let Some(turns) = self.turns {
+            return self.generate(&turns.prompt(system, user), max_new_tokens);
+        }
+        let mut messages = vec![LlamaChatMessage::new("user".into(), user.into())?];
+        if !system.is_empty() {
+            messages.insert(0, LlamaChatMessage::new("system".into(), system.into())?);
+        }
         let template = self
             .template
             .as_ref()

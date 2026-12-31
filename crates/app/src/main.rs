@@ -630,17 +630,19 @@ impl App {
                 if let Some(id) = settings
                     .models
                     .get(&role)
+                    .map(|id| reg.current_id(id))
                     .filter(|id| reg.get(id).is_ok_and(|m| m.has_role(role)))
                 {
-                    selection.insert(role, id.clone());
+                    selection.insert(role, id.to_string());
                 }
             }
             if let Some(id) = settings
                 .models
                 .get(&Role::Translate)
+                .map(|id| reg.current_id(id))
                 .filter(|id| reg.get(id).is_ok_and(can_translate))
             {
-                selection.insert(Role::Translate, id.clone());
+                selection.insert(Role::Translate, id.to_string());
             }
         }
         let mut app = App {
@@ -1300,6 +1302,10 @@ impl App {
                 Some(tr!("Download the speech models in Settings first.").into());
             return self.start_next();
         };
+        let asr_language = self
+            .entry(Role::Asr)
+            .and_then(ModelEntry::only_language)
+            .map(str::to_string);
         let diar_models = self
             .model_path(Role::DiarSegmentation)
             .zip(self.model_path(Role::DiarEmbedding));
@@ -1342,6 +1348,7 @@ impl App {
             about: job.about.clone(),
             num_speakers,
             asr_model: asr,
+            asr_language,
             vad_model: vad,
             diar_models,
             llm_model,
@@ -4461,7 +4468,7 @@ fn is_audio_file(path: &std::path::Path) -> bool {
 }
 
 /// General models, and models made only for translation whose own prompt format ViPr has
-/// (TranslateGemma). Others, such as Hunyuan-MT, aren't offered (`jobs::translate_model` refuses them).
+/// (TranslateGemma, Hy-MT3). Others, such as Seed-X, aren't offered (`jobs::translate_model` refuses them).
 fn can_translate(model: &ModelEntry) -> bool {
     model.has_role(Role::Translate)
         && (model.has_role(Role::Llm)
@@ -4911,14 +4918,16 @@ mod tests {
     }
 
     #[test]
-    fn translategemma_can_be_chosen_for_translation_but_hunyuan_cannot() {
+    fn translation_models_with_a_known_prompt_can_be_chosen_but_seed_x_cannot() {
         let file = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../models.json");
         let registry = engine::registry::Registry::load_default(Some(&file)).unwrap();
         let can = |id: &str| super::can_translate(registry.get(id).unwrap());
         assert!(can("translategemma-4b-it-q4_k_m"));
         assert!(can("translategemma-12b-it-q4_k_m"));
         assert!(can("qwen3-4b-instruct-2507-q4_k_m"));
-        assert!(!can("hunyuan-mt-7b-q4_k_m"));
+        assert!(can("hy-mt3-7b-q4_k_m"));
+        assert!(can("hy-mt3-1.8b-q4_k_m"));
+        assert!(!can("seed-x-instruct-7b-q4_k_m"));
         assert!(!can("whisper-large-v3-turbo"));
     }
 

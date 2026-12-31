@@ -173,6 +173,14 @@ impl ModelEntry {
         self.roles.contains(&role)
     }
 
+    /// The language code of a model made for one language (`"en"`, `"fa"`). `None` for the others.
+    pub fn only_language(&self) -> Option<&str> {
+        match self.languages.as_slice() {
+            [one] if one != "any" && one != "multilingual" => Some(one),
+            _ => None,
+        }
+    }
+
     /// How the model is prompted. `None` for a prompt format ViPr doesn't know, so it can't be used.
     pub fn prompt_style(&self) -> Option<crate::translate::PromptStyle> {
         crate::translate::PromptStyle::from_name(self.prompt.as_deref().unwrap_or(""))
@@ -193,6 +201,12 @@ pub enum Fit {
     /// The model does not list the backend we would use.
     Unsupported,
 }
+
+/// Models taken out of the built-in list, each with the one that replaces it.
+const REPLACED: [(&str, &str); 2] = [
+    ("silero-vad-v5.1.2", "silero-vad-v6.2.0"),
+    ("hunyuan-mt-7b-q4_k_m", "hy-mt3-7b-q4_k_m"),
+];
 
 /// MiB kept free for the CUDA context, KV cache and activations.
 const VRAM_MARGIN_MB: u64 = 400;
@@ -342,6 +356,18 @@ impl Registry {
             .ok_or_else(|| Error::UnknownModel(id.to_string()))
     }
 
+    /// What a saved choice of `id` means now: `id` itself while it is listed (also by the user's own list), else the
+    /// model that replaced it. The old file stays on disk.
+    pub fn current_id<'a>(&self, id: &'a str) -> &'a str {
+        if self.get(id).is_ok() {
+            return id;
+        }
+        REPLACED
+            .iter()
+            .find(|(old, _)| *old == id)
+            .map_or(id, |(_, new)| new)
+    }
+
     pub fn for_role(&self, role: Role) -> impl Iterator<Item = &ModelEntry> {
         self.models.iter().filter(move |m| m.has_role(role))
     }
@@ -454,6 +480,49 @@ mod tests {
             reg.recommend(Role::Llm, Preset::Best, &d).unwrap().id,
             "qwen3-4b-instruct-2507-q4_k_m"
         );
+    }
+
+    #[test]
+    fn a_saved_choice_of_a_removed_model_moves_to_its_replacement() {
+        let mut reg = Registry::load(&root_models()).unwrap();
+        let saved: crate::settings::Settings = serde_json::from_str(
+            r#"{"models":{"vad":"silero-vad-v5.1.2","translate":"hunyuan-mt-7b-q4_k_m"}}"#,
+        )
+        .unwrap();
+        for (role, id) in &saved.models {
+            let now = reg.current_id(id);
+            assert_ne!(now, id);
+            assert!(reg.get(now).unwrap().has_role(*role), "{now}");
+        }
+        assert_eq!(
+            reg.current_id("whisper-large-v3-turbo"),
+            "whisper-large-v3-turbo"
+        );
+        assert_eq!(reg.current_id("never-heard-of-it"), "never-heard-of-it");
+        // a user's own list may still hold the old model, and then the choice stays
+        let mut own = reg.get("silero-vad-v6.2.0").unwrap().clone();
+        own.id = "silero-vad-v5.1.2".into();
+        reg.models.push(own);
+        assert_eq!(reg.current_id("silero-vad-v5.1.2"), "silero-vad-v5.1.2");
+    }
+
+    #[test]
+    fn a_model_for_one_language_is_never_recommended_unless_it_is_english() {
+        let reg = Registry::load(&root_models()).unwrap();
+        let persian = reg.get("whisper-large-v3-turbo-persian-v6-q8_0").unwrap();
+        assert_eq!(persian.only_language(), Some("fa"));
+        assert_eq!(
+            reg.get("whisper-large-v3-turbo").unwrap().only_language(),
+            None
+        );
+        for preset in [Preset::Fast, Preset::Balanced, Preset::Best] {
+            for vram in [300, 1000, 2048, 4096, 24_000] {
+                let d = det(Backend::Cuda, Some(vram));
+                if let Some(m) = reg.recommend(Role::Asr, preset, &d) {
+                    assert!(matches!(m.only_language(), None | Some("en")), "{}", m.id);
+                }
+            }
+        }
     }
 
     #[test]

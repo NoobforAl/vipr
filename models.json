@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "_comment": "Built-in model list. Users add their own in models.user.json (same format); an entry with the same id overrides the built-in one. sizes/sha256 were read from the hosting site on 2026-11-04. min_vram_mb is an ESTIMATE until measured in Phase 2-4.",
+  "_comment": "Built-in model list. Users add their own in models.user.json (same format); an entry with the same id overrides the built-in one. sizes/sha256 were read from the hosting site on 2026-11-04 (entries added later: 2027-01-01). min_vram_mb is an ESTIMATE until measured in Phase 2-4.",
   "models": [
     {
       "id": "whisper-large-v3-turbo-q5_0",
@@ -63,13 +63,28 @@
       "notes": "For weak GPUs / CPU-only machines."
     },
     {
-      "id": "silero-vad-v5.1.2",
-      "name": "Silero voice activity detector (GGML)",
+      "id": "whisper-large-v3-turbo-persian-v6-q8_0",
+      "name": "Whisper large-v3-turbo Persian v6 (Q8_0, Persian only)",
+      "roles": ["asr"],
+      "format": "whisper-ggml",
+      "source": { "kind": "hf", "repo": "ferkapola/whisper-large-v3-turbo-persian-v6-ggml", "file": "ggml-persian-v3-turbo-v6-q8_0.bin" },
+      "size_bytes": 874188075,
+      "sha256": "1201612c28cd8dfb93e25188b4e99d4c12ba205f542f21914cc27b03974d629d",
+      "license": "CC-BY-4.0 (givia/whisper-large-v3-turbo-persian; GGML conversion by ferkapola)",
+      "languages": ["fa"],
+      "min_vram_mb": 1400,
+      "backends": ["cuda", "vulkan", "metal", "cpu"],
+      "presets": [],
+      "notes": "Fine-tuned for Persian speech; choose it only for Persian recordings. Text cleanup does not work on Persian yet. Not tested in ViPr yet."
+    },
+    {
+      "id": "silero-vad-v6.2.0",
+      "name": "Silero voice activity detector 6.2 (GGML)",
       "roles": ["vad"],
       "format": "whisper-ggml",
-      "source": { "kind": "hf", "repo": "ggml-org/whisper-vad", "file": "ggml-silero-v5.1.2.bin" },
+      "source": { "kind": "hf", "repo": "ggml-org/whisper-vad", "file": "ggml-silero-v6.2.0.bin" },
       "size_bytes": 885098,
-      "sha256": "29940d98d42b91fbd05ce489f3ecf7c72f0a42f027e4875919a28fb4c04ea2cf",
+      "sha256": "2aa269b785eeb53a82983a20501ddf7c1d9c48e33ab63a41391ac6c9f7fb6987",
       "license": "MIT",
       "languages": ["any"],
       "min_vram_mb": 0,
@@ -102,12 +117,28 @@
       "filename": "wespeaker_en_voxceleb_CAM++.onnx",
       "size_bytes": 29292684,
       "sha256": "c46fad10b5f81e1aa4a60c162714208577093655076c5450f8c469e522ec54ef",
-      "license": "unverified - check WeSpeaker / VoxCeleb terms before shipping",
+      "license": "CC-BY-4.0 (WeSpeaker: weights follow the licence of the training data, VoxCeleb); its official model card says Apache-2.0 instead, so credit WeSpeaker and VoxCeleb",
       "languages": ["en"],
       "min_vram_mb": 0,
       "backends": ["cuda", "vulkan", "metal", "cpu"],
       "presets": ["fast", "balanced", "best"],
       "notes": "Hash computed by us from the pyannote-rs v0.1.0 release file."
+    },
+    {
+      "id": "wespeaker-resnet293-lm-voxceleb",
+      "name": "WeSpeaker ResNet293-LM speaker embedding (ONNX, large, slower)",
+      "roles": ["diar-embedding"],
+      "format": "onnx",
+      "source": { "kind": "url", "url": "https://github.com/k2-fsa/sherpa-onnx/releases/download/speaker-recongition-models/wespeaker_en_voxceleb_resnet293_LM.onnx" },
+      "filename": "wespeaker_en_voxceleb_resnet293_LM.onnx",
+      "size_bytes": 114336566,
+      "sha256": "2aabeca5e19cc249b2cffe709953ca7302e7eb6477b9e2ce81ab919be7e9ddcd",
+      "license": "CC-BY-4.0 (WeSpeaker, trained on VoxCeleb)",
+      "languages": ["en"],
+      "min_vram_mb": 0,
+      "backends": ["cuda", "vulkan", "metal", "cpu"],
+      "presets": [],
+      "notes": "Bigger model that runs on the CPU, so speaker detection takes longer. Voices remembered with one speaker model are not recognised with another. ViPr's similarity limits were set with CAM++."
     },
     {
       "id": "qwen3-4b-instruct-2507-q4_k_m",
@@ -260,6 +291,21 @@
       "notes": "Same model as the default with almost no quantisation loss. Needs a 6 GB GPU or more."
     },
     {
+      "id": "qwen3.5-4b-q4_k_m",
+      "name": "Qwen3.5 4B (Q4_K_M)",
+      "roles": ["llm", "translate"],
+      "format": "gguf",
+      "source": { "kind": "hf", "repo": "unsloth/Qwen3.5-4B-GGUF", "file": "Qwen3.5-4B-Q4_K_M.gguf" },
+      "size_bytes": 2740937888,
+      "sha256": "00fe7986ff5f6b463e62455821146049db6f9313603938a70800d1fb69ef11a4",
+      "license": "Apache-2.0",
+      "languages": ["multilingual"],
+      "min_vram_mb": 3400,
+      "backends": ["cuda", "vulkan", "metal", "cpu"],
+      "presets": [],
+      "notes": "Newer Qwen model, used with its thinking mode off. Third-party GGUF conversion. Not tested for cleanup yet."
+    },
+    {
       "id": "gemma-3-4b-it-q4_k_m",
       "name": "Gemma 3 4B Instruct (Q4_K_M)",
       "roles": ["llm", "translate"],
@@ -383,19 +429,36 @@
       "notes": "Best quality translation option here (google/translategemma-12b-it); needs a 10 GB GPU or a fast CPU with plenty of RAM. Translation only, no glossary or background."
     },
     {
-      "id": "hunyuan-mt-7b-q4_k_m",
-      "name": "Hunyuan-MT 7B (Q4_K_M, translation only)",
+      "id": "hy-mt3-7b-q4_k_m",
+      "name": "Hy-MT3 7B (Q4_K_M, translation only)",
       "roles": ["translate"],
       "format": "gguf",
-      "source": { "kind": "hf", "repo": "mradermacher/Hunyuan-MT-7B-GGUF", "file": "Hunyuan-MT-7B.Q4_K_M.gguf" },
-      "size_bytes": 4624950272,
-      "sha256": "08b4dd8f25002592526194defd2481febcc9008fe37e67accde9bbe29d28cecf",
-      "license": "Tencent Hunyuan community licence - unverified, check territory limits before shipping",
+      "source": { "kind": "hf", "repo": "tencent/Hy-MT3-7B-GGUF", "file": "Hy-MT3-7B-Q4_K_M.gguf" },
+      "size_bytes": 5145531232,
+      "sha256": "e08a5098918c6615e1a84fbe714637237bfdc832e17761bdde4bb65878eb17c9",
+      "license": "Apache-2.0",
       "languages": ["multilingual"],
-      "min_vram_mb": 5500,
+      "min_vram_mb": 6100,
       "backends": ["cuda", "vulkan", "metal", "cpu"],
       "presets": [],
-      "notes": "Tencent's translation model (about 33 languages, strong for Chinese and Asian languages). Third-party GGUF conversion. Needs its own prompt format."
+      "prompt": "hy-mt",
+      "notes": "Tencent's translation model (about 100 languages), official GGUF. Uses its own prompt, one sentence at a time, so it ignores the glossary and the profile's background. Translation only: it can't clean up text."
+    },
+    {
+      "id": "hy-mt3-1.8b-q4_k_m",
+      "name": "Hy-MT3 1.8B (Q4_K_M, small, translation only)",
+      "roles": ["translate"],
+      "format": "gguf",
+      "source": { "kind": "hf", "repo": "tencent/Hy-MT3-1.8B-GGUF", "file": "Hy-MT3-1.8B-Q4_K_M.gguf" },
+      "size_bytes": 1348432160,
+      "sha256": "bae6e591103654ff43ef0de7d1492f6e6df1f955505f6bb2cc52e86fc399a942",
+      "license": "Apache-2.0",
+      "languages": ["multilingual"],
+      "min_vram_mb": 2000,
+      "backends": ["cuda", "vulkan", "metal", "cpu"],
+      "presets": [],
+      "prompt": "hy-mt",
+      "notes": "Small version of Hy-MT3 for weak GPUs and CPU, official GGUF. Same limits as the 7B: translation only, no glossary or background."
     },
     {
       "id": "seed-x-instruct-7b-q4_k_m",

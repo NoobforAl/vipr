@@ -123,8 +123,8 @@ struct Args {
     kv_f16: bool,
     #[arg(long, default_value_t = 4)]
     threads: i32,
-    /// Translate only: `chat` (the model's chat template) or `translategemma` (Google's TranslateGemma,
-    /// which has a fixed prompt of its own)
+    /// Translate only: `chat` (the model's chat template), or the fixed prompt of a model made only for
+    /// translation: `translategemma` (Google's TranslateGemma) or `hy-mt` (Tencent's Hy-MT3)
     #[arg(long, default_value = "chat", value_parser = parse_prompt_style)]
     prompt_style: PromptStyle,
 }

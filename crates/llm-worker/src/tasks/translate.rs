@@ -98,8 +98,8 @@ pub fn translate(
 }
 
 /// [`translate`] for a model prompted in `style`. A model with a fixed prompt of its own
-/// ([`PromptStyle::TranslateGemma`]) gets one sentence group per call and no context, glossary or
-/// background, as its prompt has no place for them; the guards and the checkpoint work the same.
+/// ([`PromptStyle::TranslateGemma`], [`PromptStyle::HyMt`]) gets one sentence group per call and no context,
+/// glossary or background, as its prompt has no place for them; the guards and the checkpoint work the same.
 pub fn translate_with(
     chat: &mut dyn Chat,
     input: &TranslateInput,
@@ -185,7 +185,7 @@ pub fn translate_with(
     let mut finished_cues = already_done;
     let max_chunk = match style {
         PromptStyle::Chat => MAX_CHUNK_CUES,
-        PromptStyle::TranslateGemma => 1,
+        PromptStyle::TranslateGemma | PromptStyle::HyMt => 1,
     };
     let finished = batch::run_weighted_chunks(
         &pending,
@@ -289,11 +289,8 @@ impl Driver<'_> {
         let (Some(first), Some(last)) = (chunk.first().copied(), chunk.last().copied()) else {
             return Ok(Vec::new());
         };
-        if self.style == PromptStyle::TranslateGemma {
-            return chunk
-                .iter()
-                .map(|g| self.ask_translategemma(*g, first))
-                .collect();
+        if self.style != PromptStyle::Chat {
+            return chunk.iter().map(|g| self.ask_single(*g, first)).collect();
         }
         let chat = &*self.chat;
         let fits = |text: &str| chat.count_tokens(text) <= MAX_CONTEXT_LINE_TOKENS;
@@ -346,14 +343,22 @@ impl Driver<'_> {
         Ok(checked)
     }
 
-    /// One TranslateGemma call for group `g`: its fixed prompt, and the whole reply is the translation.
-    fn ask_translategemma(&mut self, g: usize, first: usize) -> Result<Checked> {
+    /// One call of a fixed-prompt model for group `g`: the whole reply is the translation.
+    fn ask_single(&mut self, g: usize, first: usize) -> Result<Checked> {
         let unit = &self.groups[g].unit;
-        let prompt =
-            guards::translategemma_prompt(&self.input.source_lang, &self.input.target, &unit.text)
-                .map_err(anyhow::Error::msg)?;
         let cap = guards::token_cap(self.chat.count_tokens(&unit.text), 1);
-        let reply = self.chat.complete_raw(&prompt, cap)?;
+        let reply = if self.style == PromptStyle::HyMt {
+            let user = guards::hy_mt_prompt(&self.input.target, &unit.text);
+            self.chat.complete("", &user, cap)?
+        } else {
+            let prompt = guards::translategemma_prompt(
+                &self.input.source_lang,
+                &self.input.target,
+                &unit.text,
+            )
+            .map_err(anyhow::Error::msg)?;
+            self.chat.complete_raw(&prompt, cap)?
+        };
         // a long text may come back over several lines
         let reply = reply.split_whitespace().collect::<Vec<_>>().join(" ");
         let previous = first.checked_sub(1).and_then(|p| self.finished_pair(p));
@@ -382,7 +387,7 @@ impl Driver<'_> {
 
     /// One strict retry of a single group.
     fn retry(&mut self, g: usize) -> Option<Line> {
-        if self.style == PromptStyle::TranslateGemma {
+        if self.style != PromptStyle::Chat {
             return None; // a fixed prompt and greedy decoding would give the same answer again
         }
         self.ask(&[g], true)
@@ -512,6 +517,33 @@ You are a professional English (en) to Persian (fa)"
         assert!(chat.asked[1].1.contains("How are you?") && !chat.asked[1].1.contains("Hello"));
         let texts: Vec<&str> = out.cues.iter().map(|c| c.text.as_str()).collect();
         assert_eq!(texts, ["سلام به همه.", "حال شما چطور است؟"]);
+        assert!(out.cues.iter().all(|c| c.status == CueStatus::Translated));
+    }
+
+    #[test]
+    fn hy_mt_is_asked_one_sentence_per_call_through_its_chat_turn() {
+        let mut chat = mock(|user: &str| {
+            Ok(if user.ends_with("Hello there.") {
+                "سلام به همه."
+            } else {
+                "حال شما چطور است؟"
+            }
+            .into())
+        });
+        let cues = vec![cue(1, "Hello there."), cue(2, "How are you?")];
+        let out = translate_with(
+            &mut chat,
+            &input(cues),
+            PromptStyle::HyMt,
+            None,
+            &mut |_, _| {},
+        )
+        .unwrap();
+        assert_eq!(chat.asked.len(), 2, "one call per sentence");
+        for (system, user, _) in &chat.asked {
+            assert_eq!(system, "", "no system message");
+            assert!(user.starts_with("Translate the following text into Persian."));
+        }
         assert!(out.cues.iter().all(|c| c.status == CueStatus::Translated));
     }
 

@@ -50,6 +50,8 @@ pub struct JobInput {
     pub about: About,
     pub num_speakers: usize,
     pub asr_model: PathBuf,
+    /// The language of a speech model made for one language; `None` leaves the worker's default (English).
+    pub asr_language: Option<String>,
     pub vad_model: PathBuf,
     pub diar_models: Option<(PathBuf, PathBuf)>,
     /// The cleanup engine; `None` skips the cleanup.
@@ -726,6 +728,9 @@ pub fn run(input: &JobInput, emit: &mut dyn FnMut(Event)) -> Result<(), String> 
         "--beam".into(),
         "1".into(),
     ];
+    if let Some(code) = &input.asr_language {
+        args.extend(["--language".into(), code.into()]);
+    }
     if let Some(g) = &input.glossary {
         args.extend(["--glossary".into(), s(g)]);
     }
@@ -1719,6 +1724,7 @@ mod tests {
             about: About::default(),
             num_speakers: 0,
             asr_model: PathBuf::new(),
+            asr_language: None,
             vad_model: PathBuf::new(),
             diar_models: None,
             llm_model: None,
