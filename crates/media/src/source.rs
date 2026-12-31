@@ -635,11 +635,13 @@ impl Source {
             if read {
                 let index = self.packet.stream_index as usize;
                 let wanted = matches!(self.decoders.get(index), Some(Some(_)));
-                if wanted {
+                let sound = self.sounds.contains(&index);
+                // a sound track no one asked for still shows how far the recording has got
+                if wanted || sound {
                     self.close_jump(index);
                 }
-                if self.sounds.contains(&index) {
-                    self.hear(index, wanted);
+                if sound {
+                    self.hear(index);
                 }
                 if let Some(Some(decoder)) = self.decoders.get_mut(index) {
                     decoder.decode(
@@ -674,8 +676,8 @@ impl Source {
         }
     }
 
-    /// Note the sound the packet just read holds. `moved` says [`Source::close_jump`] has been over it.
-    fn hear(&mut self, index: usize, moved: bool) {
+    /// Note the sound the packet just read holds.
+    fn hear(&mut self, index: usize) {
         let time = match self.packet.pts {
             ffi::AV_NOPTS_VALUE => self.packet.dts,
             t => t,
@@ -684,16 +686,13 @@ impl Source {
             return;
         }
         let time_base = self.input.stream(index).time_base;
-        let jumped = self
-            .jumps
-            .as_ref()
-            .filter(|_| !moved)
-            .map_or(0, |j| j.offset);
-        let at = wide_micros(time, time_base) + i128::from(self.origin) + i128::from(jumped);
+        let at = wide_micros(time, time_base) + i128::from(self.origin);
         self.heard
             .add(bounded(at), micros(self.packet.duration.max(0), time_base));
     }
 
+    /// Close up a jump in time. One stream going ahead to where another already is makes no jump: that is a
+    /// picture held while the sound went on.
     fn close_jump(&mut self, index: usize) {
         let Some(jumps) = self.jumps.as_mut() else {
             return;
@@ -703,9 +702,16 @@ impl Source {
         }
         let time_base = self.input.stream(index).time_base;
         let mut dts = rescale_far(self.packet.dts, time_base, MICROS).saturating_add(jumps.offset);
+        let reached_by_another = || {
+            let others = jumps.last.iter().enumerate().filter(|(i, _)| *i != index);
+            others
+                .filter_map(|(_, seen)| *seen)
+                .any(|(_, next)| dts.saturating_sub(next) <= JUMP_US)
+        };
         if let Some((last, next)) = jumps.last[index]
-            && (dts.saturating_sub(next).saturating_abs() > JUMP_US
-                || dts.saturating_add(100_000) < last)
+            && (next.saturating_sub(dts) > JUMP_US
+                || dts.saturating_add(100_000) < last
+                || (dts.saturating_sub(next) > JUMP_US && !reached_by_another()))
         {
             jumps.offset = jumps.offset.saturating_sub(dts.saturating_sub(next));
             dts = next;

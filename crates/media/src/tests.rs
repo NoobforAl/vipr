@@ -2209,6 +2209,43 @@ fn a_length_with_no_sound_behind_it_stays_short() {
     }
 }
 
+/// MPEG-TS may jump in time, and such jumps are closed up. A picture held while the sound goes on is not one.
+#[test]
+fn a_picture_held_in_a_transport_stream_is_no_jump() {
+    let dir = Folder::new("held ts");
+    let slides = slides(&dir, "slides.mp4", 30.0, Some(60.0));
+    let source = dir.path("slides.ts");
+    remux(&slides, &source, "mpegts", Change::default());
+    let out = dir.path("out.mp4");
+    convert(&source, &out, "mp4", Some(X264), whole());
+    // the picture that comes after half a minute is still that far in
+    let pictures = picture_count(&out);
+    assert!(pictures > 850, "{pictures}");
+    near(sound_length(&out), 60.0, 1.0);
+    // the player reads the picture alone
+    let shown = frames(&source, 0.0, format(320, 180)).len();
+    assert!(shown > 850, "{shown}");
+}
+
+/// Picture and sound jumping together is what such a jump looks like.
+#[test]
+fn a_jump_in_a_transport_stream_is_closed_up() {
+    let dir = Folder::new("jumped ts");
+    let plain = dir.path("plain.mp4");
+    clip(&plain, 4.0);
+    let source = dir.path("jumped.ts");
+    let retime = |_, at| if at > 2.0 { 1_000.0 } else { 0.0 };
+    let change = Change {
+        retime: Some(&retime),
+        ..Change::default()
+    };
+    remux(&plain, &source, "mpegts", change);
+    let out = dir.path("out.mp4");
+    convert(&source, &out, "mp4", Some(X264), whole());
+    near(duration(&out), 4.0, 0.3);
+    near(sound_length(&out), 4.0, 0.3);
+}
+
 /// Seeking more than an hour into a held picture still shows that picture, not the one after it.
 #[test]
 fn a_picture_held_for_hours_is_found_by_a_seek() {
