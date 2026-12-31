@@ -143,6 +143,11 @@ fn outline(c: Color, radius: f32) -> Border {
     }
 }
 
+/// The edge of anything that is clicked or typed into: lighter than a panel hairline, so it is seen at rest.
+fn control_edge(t: Tokens) -> Color {
+    mix(t.rule, t.faint, 0.45)
+}
+
 // ------------------------------------------------------------------ containers
 
 /// Raised panel: the raised colour, hairline border.
@@ -294,11 +299,11 @@ pub fn outline_btn(t: Tokens) -> impl Fn(&Theme, button::Status) -> button::Styl
             button::Status::Disabled => (None, t.faint),
             _ => (None, t.text),
         };
-        // The edge is lighter than a panel hairline so the button reads as one at rest; a disabled one keeps a dim edge.
+        // a disabled button keeps a dim edge
         let edge = match status {
             button::Status::Disabled => with_alpha(t.rule, 0.6),
             button::Status::Hovered | button::Status::Pressed => t.faint,
-            _ => mix(t.rule, t.faint, 0.45),
+            _ => control_edge(t),
         };
         button::Style {
             background: bg,
@@ -348,23 +353,54 @@ pub fn nav_item(t: Tokens, active: bool) -> impl Fn(&Theme, button::Status) -> b
     }
 }
 
-/// Segmented-control button.
+/// Segmented-control button. A disabled one is dimmed, its text as well as its edge.
 pub fn segment(t: Tokens, selected: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
     move |_, status| {
         let hovered = matches!(status, button::Status::Hovered | button::Status::Pressed);
-        button::Style {
-            background: Some(Background::Color(if selected {
-                t.accent_fill
-            } else if hovered {
-                t.hover
-            } else {
-                Color::TRANSPARENT
-            })),
-            text_color: if selected { t.on_accent } else { t.muted },
-            border: outline(
-                if selected { t.accent_fill } else { t.rule },
-                RADIUS_CONTROL,
+        let disabled = matches!(status, button::Status::Disabled);
+        let (background, text_color, edge) = match (disabled, selected) {
+            (true, true) => (t.hover, t.muted, with_alpha(t.rule, 0.6)),
+            (true, false) => (
+                Color::TRANSPARENT,
+                with_alpha(t.faint, 0.6),
+                with_alpha(t.rule, 0.6),
             ),
+            (false, true) => (t.accent_fill, t.on_accent, t.accent_fill),
+            (false, false) if hovered => (t.hover, t.muted, t.faint),
+            (false, false) => (Color::TRANSPARENT, t.muted, control_edge(t)),
+        };
+        button::Style {
+            background: Some(Background::Color(background)),
+            text_color,
+            border: outline(edge, RADIUS_CONTROL),
+            ..Default::default()
+        }
+    }
+}
+
+/// The fill of a chosen [`choice_card`]: a light tint, so the card's text keeps its ordinary colours and still reads.
+fn choice_fill(t: Tokens) -> Color {
+    mix(t.bubble, t.accent_fill, 0.14)
+}
+
+/// A whole card that is clicked to choose it, such as one side of a comparison. The chosen one has a light accent
+/// fill and a 2 px accent edge.
+pub fn choice_card(t: Tokens, selected: bool) -> impl Fn(&Theme, button::Status) -> button::Style {
+    move |_, status| {
+        let (background, edge, width) = match status {
+            _ if selected => (Some(choice_fill(t)), t.accent, 2.0),
+            button::Status::Hovered | button::Status::Pressed => (Some(t.hover), t.faint, 1.0),
+            button::Status::Disabled => (None, with_alpha(t.rule, 0.6), 1.0),
+            button::Status::Active => (None, control_edge(t), 1.0),
+        };
+        button::Style {
+            background: background.map(Background::Color),
+            text_color: t.text,
+            border: Border {
+                color: edge,
+                width,
+                radius: border::radius(RADIUS_CONTROL),
+            },
             ..Default::default()
         }
     }
@@ -555,7 +591,7 @@ pub fn input(t: Tokens) -> impl Fn(&Theme, text_input::Status) -> text_input::St
         let border_color = match status {
             text_input::Status::Focused { .. } => t.accent,
             text_input::Status::Hovered => t.faint,
-            _ => t.rule,
+            _ => control_edge(t),
         };
         text_input::Style {
             background: Background::Color(t.well),
@@ -573,7 +609,7 @@ pub fn pick(t: Tokens) -> impl Fn(&Theme, pick_list::Status) -> pick_list::Style
         let border_color = match status {
             pick_list::Status::Opened { .. } => t.accent,
             pick_list::Status::Hovered => t.faint,
-            _ => t.rule,
+            _ => control_edge(t),
         };
         pick_list::Style {
             text_color: t.text,
@@ -581,6 +617,24 @@ pub fn pick(t: Tokens) -> impl Fn(&Theme, pick_list::Status) -> pick_list::Style
             handle_color: t.muted,
             background: Background::Color(t.well),
             border: outline(border_color, RADIUS_CONTROL),
+        }
+    }
+}
+
+/// A multi-line box that is typed into, looking like [`input`].
+pub fn editor(t: Tokens) -> impl Fn(&Theme, text_editor::Status) -> text_editor::Style {
+    move |_, status| {
+        let border_color = match status {
+            text_editor::Status::Focused { .. } => t.accent,
+            text_editor::Status::Hovered => t.faint,
+            _ => control_edge(t),
+        };
+        text_editor::Style {
+            background: Background::Color(t.well),
+            border: outline(border_color, RADIUS_CONTROL),
+            placeholder: t.faint,
+            value: t.text,
+            selection: with_alpha(t.accent_fill, 0.55),
         }
     }
 }
@@ -768,6 +822,8 @@ mod tests {
                 ("ok on bg", t.ok, t.bg),
                 ("warn on bg", t.warn, t.bg),
                 ("bad on bg", t.bad, t.bg),
+                ("text on a chosen card", t.text, choice_fill(t)),
+                ("muted on a chosen card", t.muted, choice_fill(t)),
             ] {
                 let ratio = contrast(fg, bg);
                 assert!(ratio >= 4.5, "{name}: {what} is only {ratio:.2}");

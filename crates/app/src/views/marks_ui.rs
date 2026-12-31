@@ -15,6 +15,7 @@ use engine::diff::DiffKind;
 use engine::history::{Entry, Kind as Change, Undo};
 use engine::lang::clean_separators;
 use engine::marks::{Mark, MarkKind, MarkStore};
+use iced::alignment::Horizontal;
 use iced::futures::channel::oneshot;
 use iced::keyboard::{Key, Modifiers};
 use iced::widget::scrollable::{AbsoluteOffset, Direction, Scrollbar};
@@ -625,20 +626,22 @@ pub fn view<'a>(
                 .map(|at| Msg::Add(kind, at)),
         )
     };
-    let mut title = row![
+    // The title on a line of its own, then the actions, which wrap: they don't all fit beside it.
+    let title = row![
         text(tr!("Subtitles")).size(14).color(t.text),
         icons::info_tip(
             tr!("Click a line to jump there. The flag marks a line, and + adds a bookmark between two lines."),
             t
         ),
-        space::horizontal(),
-        add(icons::BOOKMARK, tr!("Bookmark"), MarkKind::Bookmark),
-        add(icons::FLAG, tr!("Flag line"), MarkKind::Flag),
     ]
     .spacing(4)
     .align_y(Alignment::Center);
+    let mut marking: Vec<Element<'a, Msg>> = vec![
+        add(icons::BOOKMARK, tr!("Bookmark"), MarkKind::Bookmark).into(),
+        add(icons::FLAG, tr!("Flag line"), MarkKind::Flag).into(),
+    ];
     if state.not_following && current.is_some() {
-        title = title.push(
+        marking.push(
             button(
                 row![
                     icons::icon(icons::FOLLOW, 14.0, t.text),
@@ -649,24 +652,28 @@ pub fn view<'a>(
             )
             .padding([5, 10])
             .style(theme::action(t, true))
-            .on_press(Msg::FollowAgain),
+            .on_press(Msg::FollowAgain)
+            .into(),
         );
     }
+    let mut head = column![title, actions(marking)]
+        .spacing(6)
+        .width(Length::Fill);
     let (undo, redo) = (state.undo.next_undo(), state.undo.next_redo());
     if undo.is_some() || redo.is_some() {
-        for (name, msg, enabled) in [
+        let history = [
             (tr!("Undo"), Msg::Undo, undo.is_some()),
             (tr!("Redo"), Msg::Redo, redo.is_some()),
-        ] {
-            title = title.push(
-                button(text(name).size(13))
-                    .padding([5, 10])
-                    .style(theme::action(t, false))
-                    .on_press_maybe(enabled.then_some(msg)),
-            );
-        }
+        ]
+        .map(|(name, msg, enabled)| -> Element<'a, Msg> {
+            button(text(name).size(13))
+                .padding([5, 10])
+                .style(theme::action(t, false))
+                .on_press_maybe(enabled.then_some(msg))
+                .into()
+        });
+        head = head.push(actions(history.into()));
     }
-    let mut head = column![title].spacing(4);
     for problem in [state.problem.clone(), lock_problem(state).clone()]
         .into_iter()
         .flatten()
@@ -679,26 +686,26 @@ pub fn view<'a>(
         } else {
             tr!("Show AI changes")
         };
-        let mut changes = row![
+        let mut changes: Vec<Element<'a, Msg>> = vec![
             button(text(label).size(13))
                 .padding([5, 10])
                 .style(theme::action(t, state.show_changes))
                 .on_press(Msg::ToggleChanges)
-        ]
-        .spacing(8)
-        .align_y(Alignment::Center);
+                .into(),
+        ];
         if state.show_changes {
-            changes = changes.push(
+            changes.push(
                 rich_text(vec![
-                    span("removed").color(t.bad).strikethrough(true),
+                    span(tr!("removed")).color(t.bad).strikethrough(true),
                     span("  "),
-                    span("added").color(t.ok),
+                    span(tr!("added")).color(t.ok),
                 ])
                 .on_link_click(iced::never)
-                .size(12),
+                .size(12)
+                .into(),
             );
         }
-        head = head.push(changes);
+        head = head.push(row(changes).spacing(8).align_y(Alignment::Center));
     }
 
     let marks = marks(state);
@@ -739,6 +746,16 @@ pub fn view<'a>(
         .height(Length::Fill)
         .style(theme::panel(t))
         .into()
+}
+
+/// A line of the panel's header buttons, carrying on onto another when it runs out of room.
+fn actions<'a>(buttons: Vec<Element<'a, Msg>>) -> Element<'a, Msg> {
+    let side = if crate::i18n::rtl() {
+        Horizontal::Right
+    } else {
+        Horizontal::Left
+    };
+    row(buttons).spacing(4).wrap().align_x(side).into()
 }
 
 fn gap_row<'a>(state: &State, cues: &[SubCue], prev: Option<usize>, t: Tokens) -> Element<'a, Msg> {

@@ -23,6 +23,7 @@ use iced::{Alignment, Color, Element, Length, Task};
 use crate::i18n::{column, container, row, text, tr};
 use crate::icons;
 use crate::out::{JobKind, JobRef, Out, TranslateSource, content_align};
+use crate::semibold;
 use crate::theme::{self, Tokens};
 
 /// Subtitle files are small; anything larger is not one, and would stall the preview.
@@ -626,7 +627,10 @@ async fn pick_file() -> Option<PathBuf> {
 
 pub fn view(state: &State, t: Tokens) -> Element<'_, Msg> {
     let header = row![
-        text(tr!("Import subtitles")).size(18).color(t.text),
+        text(tr!("Import subtitles"))
+            .size(22)
+            .font(semibold())
+            .color(t.text),
         space::horizontal(),
         icons::tip(
             button(icons::icon(icons::X, 16.0, t.text))
@@ -647,9 +651,16 @@ pub fn view(state: &State, t: Tokens) -> Element<'_, Msg> {
         }
     }
 
+    // a preview outgrows a short window: it scrolls, and the footer stays in view. Before one, the dialog is only
+    // as tall as it needs.
+    let height = if state.preview.is_some() {
+        Length::Fill
+    } else {
+        Length::Shrink
+    };
     let mut dialog = Column::new().spacing(14).push(header).push(
         scrollable(body.padding(iced::Padding::ZERO.right(12)))
-            .height(Length::Shrink)
+            .height(height)
             .style(theme::scroll(t)),
     );
     if let Some(error) = &state.error {
@@ -660,6 +671,8 @@ pub fn view(state: &State, t: Tokens) -> Element<'_, Msg> {
     container(dialog)
         .padding(20)
         .max_width(720)
+        .height(height)
+        .max_height(760.0)
         .style(theme::dialog(t))
         .into()
 }
@@ -690,6 +703,7 @@ fn source_view(state: &State, t: Tokens) -> Element<'_, Msg> {
         text_editor(&state.paste)
             .placeholder(tr!("Paste subtitle text"))
             .on_action(Msg::PasteEdit)
+            .style(theme::editor(t))
             .height(Length::Fixed(110.0))
             .size(13)
             .padding(9),
@@ -719,33 +733,35 @@ fn preview_view<'a>(state: &'a State, preview: &'a Preview, t: Tokens) -> Elemen
         t.accent
     };
 
-    let mut facts = row![
-        chip(format_name(preview.format).to_string(), format_color),
-        chip(count, count_color),
-    ]
-    .spacing(8)
-    .align_y(Alignment::Center);
+    // collected first, so the whole line is mirrored in a right to left interface
+    let mut facts: Vec<Element<'a, Msg>> = vec![
+        chip(format_name(preview.format).to_string(), format_color).into(),
+        chip(count, count_color).into(),
+    ];
 
     if state.bytes.is_some() {
         let mut options = vec![EncodingChoice(None)];
         options.extend(ENCODINGS.iter().map(|e| EncodingChoice(Some(e))));
-        facts = facts.push(space::horizontal());
-        facts = facts.push(
+        facts.push(space::horizontal().into());
+        facts.push(
             text(tr!("Read as {0}", preview.encoding))
                 .size(12)
-                .color(t.muted),
+                .color(t.muted)
+                .into(),
         );
-        facts = facts.push(
+        facts.push(
             pick_list(options, Some(EncodingChoice(state.encoding)), Msg::Encoding)
                 .text_size(12)
                 .padding([4, 8])
-                .style(theme::pick(t)),
+                .style(theme::pick(t))
+                .into(),
         );
     } else {
-        facts = facts.push(chip(tr!("Pasted").to_string(), t.muted));
+        facts.push(chip(tr!("Pasted").to_string(), t.muted).into());
     }
 
-    let mut col = Column::new().spacing(8).push(facts);
+    let facts = row(facts).spacing(8).align_y(Alignment::Center);
+    let mut col = column(std::iter::empty()).spacing(8).push(facts);
     if let Some(name) = &preview.source_name {
         col = col.push(content_text(name, 12.0, t.muted));
     }
@@ -792,6 +808,20 @@ fn action_view(state: &State, t: Tokens) -> Element<'_, Msg> {
             .style(theme::segment(t, state.action == action))
             .on_press_maybe(enabled.then_some(Msg::Action(action)))
     };
+    let no_translation = state.translations.is_empty();
+    let mut with_translation: Element<'_, Msg> = seg(
+        tr!("Compare with translation"),
+        Action::CompareTranslation,
+        !no_translation,
+    )
+    .into();
+    if no_translation {
+        with_translation = icons::tip(
+            with_translation,
+            tr!("Translate this result first: there is no translation to compare with yet."),
+            t,
+        );
+    }
     let choices = row![
         seg(tr!("Translate"), Action::Translate, true),
         seg(
@@ -799,11 +829,7 @@ fn action_view(state: &State, t: Tokens) -> Element<'_, Msg> {
             Action::CompareTranscript,
             true
         ),
-        seg(
-            tr!("Compare with translation"),
-            Action::CompareTranslation,
-            !state.translations.is_empty()
-        ),
+        with_translation,
     ]
     .spacing(8);
 

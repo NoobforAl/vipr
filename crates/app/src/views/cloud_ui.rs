@@ -5,7 +5,7 @@ use std::fmt;
 
 use engine::openrouter::{self, Client, KeyInfo, RemoteModel, WARNING_VERSION};
 use engine::settings::{AiTask, Settings};
-use iced::widget::{checkbox, combo_box, space, text_input, toggler};
+use iced::widget::{checkbox, combo_box, scrollable, space, text_input, toggler};
 use iced::{Alignment, Element, Length, Task};
 
 use crate::i18n::{column, container, row, text, tr};
@@ -69,6 +69,8 @@ pub struct State {
     /// The warning is open over Settings.
     warning: bool,
     ticked: bool,
+    /// "Remove" was pressed and waits for a yes: the key can't be read back once it is gone.
+    confirm_remove: bool,
     check: Check,
     models: Models,
     picker: combo_box::State<ModelChoice>,
@@ -84,6 +86,8 @@ pub enum Msg {
     Tick(bool),
     Accept,
     Decline,
+    AskRemoveKey,
+    KeepKey,
     RemoveKey,
     TestKey,
     Tested(Result<KeyInfo, String>),
@@ -195,6 +199,7 @@ fn store_typed(state: &mut State) -> (Task<Msg>, Out) {
 pub fn update(state: &mut State, msg: Msg, settings: &mut Settings) -> (Task<Msg>, Out) {
     let task = match msg {
         Msg::EditKey => {
+            state.confirm_remove = false;
             state.editing = true;
             state.typed.clear();
             Task::none()
@@ -245,7 +250,16 @@ pub fn update(state: &mut State, msg: Msg, settings: &mut Settings) -> (Task<Msg
             state.ticked = false;
             Task::none()
         }
+        Msg::AskRemoveKey => {
+            state.confirm_remove = true;
+            Task::none()
+        }
+        Msg::KeepKey => {
+            state.confirm_remove = false;
+            Task::none()
+        }
         Msg::RemoveKey => {
+            state.confirm_remove = false;
             return match secret::remove() {
                 Ok(()) => {
                     state.saved = None;
@@ -342,27 +356,50 @@ fn key_rows<'a>(state: &'a State, t: Tokens) -> Element<'a, Msg> {
                     button(text(tr!("Remove")).size(13))
                         .padding([7, 12])
                         .style(theme::outline_btn(t))
-                        .on_press(Msg::RemoveKey),
+                        .on_press(Msg::AskRemoveKey),
                 ]
                 .spacing(8)
                 .align_y(Alignment::Center),
             );
+            if state.confirm_remove {
+                col = col.push(
+                    row![
+                        text(tr!(
+                            "Remove the saved key? Every AI job will run on this computer again."
+                        ))
+                        .size(13)
+                        .color(t.warn)
+                        .width(Length::Fill),
+                        button(text(tr!("Remove")).size(13))
+                            .padding([7, 12])
+                            .style(theme::outline_btn(t))
+                            .on_press(Msg::RemoveKey),
+                        button(text(tr!("Keep")).size(13))
+                            .padding([7, 12])
+                            .style(theme::outline_btn(t))
+                            .on_press(Msg::KeepKey),
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center),
+                );
+            }
         }
         _ => {
             let typed = !state.typed.trim().is_empty();
-            let mut buttons = row![
+            let mut buttons: Vec<Element<'a, Msg>> = vec![
                 button(text(tr!("Save key")).size(13))
                     .padding([7, 12])
                     .style(theme::primary(t))
                     .on_press_maybe(typed.then_some(Msg::SaveKey))
-            ]
-            .spacing(8);
+                    .into(),
+            ];
             if state.saved.is_some() {
-                buttons = buttons.push(
+                buttons.push(
                     button(text(tr!("Cancel")).size(13))
                         .padding([7, 12])
                         .style(theme::ghost(t))
-                        .on_press(Msg::CancelEdit),
+                        .on_press(Msg::CancelEdit)
+                        .into(),
                 );
             }
             col = col.push(
@@ -377,7 +414,7 @@ fn key_rows<'a>(state: &'a State, t: Tokens) -> Element<'a, Msg> {
                     .size(13)
                     .padding(8)
                     .style(theme::input(t)),
-                    buttons,
+                    row(buttons).spacing(8),
                 ]
                 .spacing(8)
                 .align_y(Alignment::Center),
@@ -462,7 +499,9 @@ fn task_row<'a>(
                 move |c| Msg::Pick(task, c),
             )
             .size(13)
-            .padding(8),
+            .padding(8)
+            .input_style(theme::input(t))
+            .menu_style(theme::search_menu(t)),
         );
         col = col.push(match (&selected, id.is_empty()) {
             (_, true) => small(
@@ -600,35 +639,33 @@ pub fn warning_view(state: &State, t: Tokens) -> Element<'_, Msg> {
     let store = tr!(
         "Anyone who has the key can spend your credit. ViPr keeps it in {STORE_NAME}. If it leaks, delete it on openrouter.ai."
     );
-    container(
-        column![
-            text(tr!("Before you use OpenRouter")).size(18).font(semibold()).color(t.text),
-            point(
-                icons::ALERT,
-                t.warn,
-                tr!("Your text leaves this computer"),
-                tr!("Transcripts, speaker names, project notes and glossary words are sent over the internet to OpenRouter \
+    let points = column![
+                point(
+                    icons::ALERT,
+                    t.warn,
+                    tr!("Your text leaves this computer"),
+                    tr!("Transcripts, speaker names, project notes and glossary words are sent over the internet to OpenRouter \
                  and to the company that runs the model you pick."),
-                t,
-            ),
-            point(
-                icons::ALERT,
-                t.warn,
-                tr!("It may be stored or used for training"),
-                tr!("Depending on the provider, your text may be logged or used to train models. ViPr asks for providers that \
+                    t,
+                ),
+                point(
+                    icons::ALERT,
+                    t.warn,
+                    tr!("It may be stored or used for training"),
+                    tr!("Depending on the provider, your text may be logged or used to train models. ViPr asks for providers that \
                  don't, but cannot guarantee it. Don't use cloud AI for confidential, medical, legal or other private recordings."),
-                t,
-            ),
-            point(
-                icons::ALERT,
-                t.warn,
-                tr!("You pay for every request"),
-                tr!("OpenRouter charges your account for each job. Long recordings and translations cost more, and prices \
+                    t,
+                ),
+                point(
+                    icons::ALERT,
+                    t.warn,
+                    tr!("You pay for every request"),
+                    tr!("OpenRouter charges your account for each job. Long recordings and translations cost more, and prices \
                  change. Check a model's price before you pick it."),
-                t,
-            ),
-            column![
-                row![
+                    t,
+                ),
+                column![
+                    row![
                     icons::icon(icons::INFO, 18.0, t.accent),
                     column![
                         text(tr!("The key is like a password")).size(14).font(semibold()).color(t.text),
@@ -636,16 +673,29 @@ pub fn warning_view(state: &State, t: Tokens) -> Element<'_, Msg> {
                     ]
                     .spacing(2)
                     .width(Length::Fill),
-                ]
-                .spacing(12),
-            ],
-            point(
-                icons::CHECK,
-                t.ok,
-                tr!("Audio and video stay here"),
-                tr!("Only text is sent, and only for the jobs you move to OpenRouter. Everything else keeps running on this computer."),
-                t,
-            ),
+                    ]
+                    .spacing(12),
+                ],
+                point(
+                    icons::CHECK,
+                    t.ok,
+                    tr!("Audio and video stay here"),
+                    tr!("Only text is sent, and only for the jobs you move to OpenRouter. Everything else keeps running on this computer."),
+                    t,
+                ),
+    ]
+    .spacing(14)
+    .padding(iced::Padding::ZERO.right(12));
+    // on a short window the points scroll, and the box and buttons stay in view
+    container(
+        column![
+            text(tr!("Before you use OpenRouter"))
+                .size(22)
+                .font(semibold())
+                .color(t.text),
+            scrollable(points)
+                .height(Length::Fill)
+                .style(theme::scroll(t)),
             checkbox(state.ticked)
                 .label(tr!("I understand, and I want to use OpenRouter"))
                 .on_toggle(Msg::Tick)
@@ -667,6 +717,8 @@ pub fn warning_view(state: &State, t: Tokens) -> Element<'_, Msg> {
     )
     .padding(22)
     .max_width(540)
+    .height(Length::Fill)
+    .max_height(580.0)
     .style(theme::dialog(t))
     .into()
 }

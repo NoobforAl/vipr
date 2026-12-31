@@ -56,38 +56,43 @@ fn gap<'a, M: 'a>(portion: u16) -> Option<Element<'a, M>> {
 pub fn bar<'a, M: 'a>(fraction: f32, clock: f32, height: f32, t: Tokens) -> Element<'a, M> {
     let radius = height / 2.0;
     let (filled, open) = split(fraction);
-    let mut line = row![].height(height).width(Length::Fill);
+    // collected first, so the whole bar is mirrored in a right to left interface
+    let mut parts: Vec<Element<'a, M>> = Vec::new();
     if filled > 0 {
-        line = line.push(
+        parts.push(
             container(space())
                 .width(Length::FillPortion(filled))
                 .height(height)
-                .style(theme::rounded_fill(t.accent_fill, radius)),
+                .style(theme::rounded_fill(t.accent_fill, radius))
+                .into(),
         );
     }
     if open > 0 && filled > 0 {
         // with a number to show, a moving block next to it would read as a second bar
-        line = line.push(space().width(Length::FillPortion(open)));
+        parts.push(space().width(Length::FillPortion(open)).into());
     } else if open > 0 {
         let (before, size, after) = pulse(clock);
-        let mut travel = row![].height(height).width(Length::Fill).push(gap(before));
-        if size > 0 {
-            travel = travel.push(
-                container(space())
-                    .width(Length::FillPortion(size))
-                    .height(height)
-                    .style(theme::rounded_fill(
-                        theme::with_alpha(t.accent, 0.3),
-                        radius,
-                    )),
-            );
-        }
-        line = line.push(
-            container(travel.push(gap(after)))
+        let block: Option<Element<'a, M>> = (size > 0).then(|| {
+            container(space())
+                .width(Length::FillPortion(size))
+                .height(height)
+                .style(theme::rounded_fill(
+                    theme::with_alpha(t.accent, 0.3),
+                    radius,
+                ))
+                .into()
+        });
+        let travel = row([gap(before), block, gap(after)].into_iter().flatten())
+            .height(height)
+            .width(Length::Fill);
+        parts.push(
+            container(travel)
                 .width(Length::FillPortion(open))
-                .height(height),
+                .height(height)
+                .into(),
         );
     }
+    let line = row(parts).height(height).width(Length::Fill);
     container(line)
         .width(Length::Fill)
         .height(height)

@@ -17,9 +17,10 @@ use engine::project::{
     AiChoice, AiPick, AiStatus, CompareFile, CompareRow, CompareSource, ProjectPaths, UserPick,
 };
 use engine::subtitles::{self, Cue};
+use iced::futures::channel::oneshot;
 use iced::keyboard::key::Named;
 use iced::keyboard::{Key, Modifiers};
-use iced::widget::{Column, Id, operation, scrollable, space, text_editor};
+use iced::widget::{Id, operation, scrollable, space, text_editor};
 use iced::{Alignment, Color, Element, Length, Task};
 
 use crate::i18n::{column, container, row, text, tr};
@@ -27,6 +28,7 @@ use crate::icons;
 use crate::import_ui::{clean_action, clock, content_text, on_thread, truncate_chars};
 use crate::out::{JobRef, Out, Page};
 use crate::theme::{self, Tokens};
+use crate::{saver, semibold};
 
 pub const PAGE_SIZE: usize = 25;
 const ROWS_ID: Id = Id::new("review-rows");
@@ -488,6 +490,8 @@ pub struct State {
     write_error: Option<String>,
     /// Why Save did nothing. Goes away with the next change of a pick.
     error: Option<String>,
+    /// "Use A/B for undecided" was pressed and waits for a yes: it fills many rows and has no undo.
+    confirm_fill: Option<Side>,
 }
 
 #[derive(Debug, Clone)]
@@ -498,6 +502,8 @@ pub enum Msg {
     },
     Choose(u64, UserPick),
     Clear(u64),
+    AskFill(Side),
+    CancelFill,
     FillUndecided(Side),
     SetFilter(Filter),
     NextPage,
@@ -514,8 +520,6 @@ pub enum Msg {
         outputs: Option<(u64, usize, usize)>,
         result: Result<(), String>,
     },
-    /// An older file was flushed on the way to another job.
-    Flushed(Result<(), String>),
     Back,
 }
 
@@ -525,6 +529,7 @@ pub enum Msg {
 /// same job keep what is in memory. Otherwise the disk holds everything, and is read again in case a
 /// new compare has finished.
 pub fn open(state: &mut State, job: &JobRef) -> (Task<Msg>, Out) {
+    state.confirm_fill = None;
     let same_job = state.job.as_ref().is_some_and(|j| j.id == job.id);
     let unwritten =
         state.writer.pending() || state.editing.is_some() || state.write_error.is_some();
@@ -548,29 +553,35 @@ pub fn open(state: &mut State, job: &JobRef) -> (Task<Msg>, Out) {
     state.error = None;
     let generation = state.generation;
     let paths = job.paths.clone();
-    let load = Task::perform(on_thread(move || load_newest(&paths)), move |result| {
-        Msg::Loaded { generation, result }
-    });
+    let load = Task::perform(
+        on_thread(move || {
+            // a write of this file may still be on its way
+            saver::wait();
+            load_newest(&paths)
+        }),
+        move |result| Msg::Loaded { generation, result },
+    );
     (Task::batch([flush, load]), Out::None)
 }
 
-/// Leaving for another job with a pick still unwritten: write it now.
-fn flush(state: &State) -> Task<Msg> {
-    let (Some(path), Some(table)) = (&state.path, &state.table) else {
-        return Task::none();
-    };
-    if !state.writer.want_json && state.write_error.is_none() {
+/// Leaving the job, or maybe closing the window: what no write covers yet is queued now, behind any write still
+/// running, instead of waiting for that one's answer, which may never be acted on.
+fn flush(state: &mut State) -> Task<Msg> {
+    // a failed write is tried once more
+    state.writer.want_json |= state.write_error.is_some();
+    if !state.writer.want_json && !state.writer.want_outputs {
         return Task::none();
     }
-    let path = path.clone();
-    let file = table.file.clone();
-    Task::perform(
-        on_thread(move || write_all(&path, &file, &[])),
-        Msg::Flushed,
-    )
+    // the save thread keeps the order, so this one need not wait for the running one
+    state.writer.finish();
+    write_next(state)
 }
 
 pub fn update(state: &mut State, msg: Msg) -> (Task<Msg>, Out) {
+    // a question on screen only stands until the user does something else
+    if !matches!(msg, Msg::Written { .. }) {
+        state.confirm_fill = None;
+    }
     match msg {
         Msg::Loaded { generation, result } => {
             if generation == state.generation {
@@ -585,6 +596,11 @@ pub fn update(state: &mut State, msg: Msg) -> (Task<Msg>, Out) {
             commit_edit(state);
             apply(state, Action::Clear { id });
         }
+        Msg::AskFill(side) => {
+            commit_edit(state);
+            state.confirm_fill = Some(side);
+        }
+        Msg::CancelFill => {}
         Msg::FillUndecided(side) => {
             commit_edit(state);
             apply(state, Action::FillUndecided(side));
@@ -651,10 +667,10 @@ pub fn update(state: &mut State, msg: Msg) -> (Task<Msg>, Out) {
                 Err(e) => state.write_error = Some(tr!("Could not save: {e}")),
             }
         }
-        Msg::Flushed(result) => return (Task::none(), notice_on_error(result)),
         Msg::Back => {
             commit_edit(state);
-            let task = write_next(state);
+            // main.rs also sends this when the window closes
+            let task = flush(state);
             let out = state
                 .job
                 .as_ref()
@@ -742,7 +758,8 @@ fn request_save(state: &mut State) {
     state.writer.want_outputs = true;
 }
 
-/// Starts the next write, if one is wanted and none is running.
+/// Starts the next write, if one is wanted and none is running. It goes on the save thread, which writes in the order
+/// asked, so an older state can't land on a newer one, and closing the window waits for it (`saver::wait`).
 fn write_next(state: &mut State) -> Task<Msg> {
     let (Some(job), Some(path), Some(table)) = (&state.job, &state.path, &state.table) else {
         return Task::none();
@@ -767,14 +784,17 @@ fn write_next(state: &mut State) -> Task<Msg> {
     let generation = state.generation;
     let path = path.clone();
     let file = table.file.clone();
-    Task::perform(
-        on_thread(move || write_all(&path, &file, &files)),
-        move |result| Msg::Written {
-            generation,
-            outputs,
-            result,
-        },
-    )
+    let (tx, rx) = oneshot::channel();
+    // queued now, not when the task is first polled, so the order is the order of the calls
+    saver::run(move || {
+        let _ = tx.send(write_all(&path, &file, &files));
+    });
+    Task::perform(rx, move |answer| Msg::Written {
+        generation,
+        outputs,
+        result: answer
+            .unwrap_or_else(|_| Err(tr!("The background task stopped unexpectedly.").to_string())),
+    })
 }
 
 /// A key nothing else used, while this page is open.
@@ -864,34 +884,45 @@ fn table_view<'a>(state: &'a State, table: &'a Table, t: Tokens) -> Element<'a, 
             .style(theme::segment(t, table.filter == filter))
             .on_press(Msg::SetFilter(filter))
     };
-    let mut head = row![
-        text(tr!("Review")).size(18).color(t.text),
+    // collected first, so the whole header is mirrored in a right to left interface
+    let mut head: Vec<Element<'a, Msg>> = vec![
+        text(tr!("Review"))
+            .size(22)
+            .font(semibold())
+            .color(t.text)
+            .into(),
         text(tr!("{0} rows", table.file.rows.len()))
             .size(13)
-            .color(t.muted),
-        space::horizontal(),
-        seg(tr!("All"), Filter::All),
-        seg(tr!("Different"), Filter::Differ),
-        seg(tr!("Undecided"), Filter::Undecided),
-    ]
-    .spacing(10)
-    .align_y(Alignment::Center);
+            .color(t.muted)
+            .into(),
+        space::horizontal().into(),
+        seg(tr!("All"), Filter::All).into(),
+        seg(tr!("Different"), Filter::Differ).into(),
+        seg(tr!("Undecided"), Filter::Undecided).into(),
+    ];
     if undecided > 0 {
-        head = head.push(
+        head.push(
             button(text(tr!("Use A for undecided")).size(13))
                 .padding([6, 12])
                 .style(theme::outline_btn(t))
-                .on_press(Msg::FillUndecided(Side::A)),
+                .on_press(Msg::AskFill(Side::A))
+                .into(),
         );
-        head = head.push(
+        head.push(
             button(text(tr!("Use B for undecided")).size(13))
                 .padding([6, 12])
                 .style(theme::outline_btn(t))
-                .on_press(Msg::FillUndecided(Side::B)),
+                .on_press(Msg::AskFill(Side::B))
+                .into(),
         );
     }
+    let head = row(head).spacing(10).align_y(Alignment::Center);
+    let confirm = state
+        .confirm_fill
+        .filter(|_| undecided > 0)
+        .map(|side| confirm_fill_view(side, undecided, t));
 
-    let mut rows = Column::new()
+    let mut rows = column(std::iter::empty())
         .spacing(10)
         .padding(iced::Padding::ZERO.right(12));
     for r in table.page_rows() {
@@ -930,18 +961,49 @@ fn table_view<'a>(state: &'a State, table: &'a Table, t: Tokens) -> Element<'a, 
     .spacing(10)
     .align_y(Alignment::Center);
 
-    column![
-        head,
+    let mut parts: Vec<Element<'a, Msg>> = vec![head.into()];
+    parts.extend(confirm);
+    parts.push(
         scrollable(rows)
             .id(ROWS_ID)
             .height(Length::Fill)
-            .style(theme::scroll(t)),
-        pager
+            .style(theme::scroll(t))
+            .into(),
+    );
+    parts.push(pager.into());
+    column(parts)
+        .spacing(12)
+        .padding(iced::Padding::new(16.0).top(0.0))
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into()
+}
+
+/// The question before "Use A/B for undecided" does it.
+fn confirm_fill_view<'a>(side: Side, undecided: usize, t: Tokens) -> Element<'a, Msg> {
+    let (question, yes) = match side {
+        Side::A => (
+            tr!("Use A for every undecided row ({undecided})?"),
+            tr!("Use A"),
+        ),
+        Side::B => (
+            tr!("Use B for every undecided row ({undecided})?"),
+            tr!("Use B"),
+        ),
+    };
+    row![
+        container(text(question).size(13).color(t.warn)).width(Length::Fill),
+        button(text(yes).size(13))
+            .padding([6, 12])
+            .style(theme::primary(t))
+            .on_press(Msg::FillUndecided(side)),
+        button(text(tr!("Cancel")).size(13))
+            .padding([6, 12])
+            .style(theme::outline_btn(t))
+            .on_press(Msg::CancelFill),
     ]
-    .spacing(12)
-    .padding(iced::Padding::new(16.0).top(0.0))
-    .width(Length::Fill)
-    .height(Length::Fill)
+    .spacing(10)
+    .align_y(Alignment::Center)
     .into()
 }
 
@@ -976,35 +1038,36 @@ fn row_view<'a>(
     let current = shown(r);
     let time = format!("#{id}   {} to {}", clock(r.start), clock(r.end));
 
-    let mut head = row![text(time).size(12).color(t.faint)]
-        .spacing(8)
-        .align_y(Alignment::Center);
+    // collected first, so the whole header is mirrored in a right to left interface
+    let mut head: Vec<Element<'a, Msg>> = vec![text(time).size(12).color(t.faint).into()];
     let ai = ai_label(&r.ai);
     if !ai.is_empty() {
-        head = head.push(
+        head.push(
             container(text(ai).size(11).color(t.accent))
                 .padding([2, 8])
-                .style(theme::chip(t.accent)),
+                .style(theme::chip(t.accent))
+                .into(),
         );
     }
     if r.user.is_some() {
-        head = head.push(
+        head.push(
             container(text(tr!("Your pick")).size(11).color(t.ok))
                 .padding([2, 8])
-                .style(theme::chip(t.ok)),
+                .style(theme::chip(t.ok))
+                .into(),
         );
     }
-    head = head.push(space::horizontal());
+    head.push(space::horizontal().into());
     if r.user.is_some() {
         let label = if r.ai.choice.is_some() {
             tr!("Use AI pick")
         } else {
             tr!("Clear")
         };
-        head = head.push(small_button(label, Msg::Clear(id), t));
+        head.push(small_button(label, Msg::Clear(id), t));
     }
-    head = head.push(small_button(tr!("Edit"), Msg::EditStart(id), t));
-    head = head.push(
+    head.push(small_button(tr!("Edit"), Msg::EditStart(id), t));
+    head.push(
         button(
             row![
                 icons::icon(icons::PLAY, 13.0, t.text),
@@ -1015,8 +1078,10 @@ fn row_view<'a>(
         )
         .padding([5, 10])
         .style(theme::outline_btn(t))
-        .on_press(Msg::Play(id)),
+        .on_press(Msg::Play(id))
+        .into(),
     );
+    let head = row(head).spacing(8).align_y(Alignment::Center);
 
     let sides = row![
         side_button(
@@ -1089,6 +1154,7 @@ fn edit_view(editing: &Editing, t: Tokens) -> Element<'_, Msg> {
     column![
         text_editor(&editing.content)
             .on_action(Msg::EditAction)
+            .style(theme::editor(t))
             .size(14)
             .padding(8)
             .height(Length::Fixed(84.0)),
@@ -1134,7 +1200,7 @@ fn side_button<'a>(
     button(column![text(label.to_string()).size(11).color(t.muted), content].spacing(4))
         .padding(10)
         .width(Length::FillPortion(1))
-        .style(theme::segment(t, selected))
+        .style(theme::choice_card(t, selected))
         .on_press_maybe(body.map(|_| msg))
         .into()
 }
@@ -1716,6 +1782,55 @@ mod tests {
         state.job = Some(job.clone());
         let _ = open(&mut state, &job);
         assert!(state.table.is_some());
+    }
+
+    #[test]
+    fn a_pick_made_while_a_write_runs_is_queued_on_the_way_out() {
+        let dir = TestDir::new("leaving");
+        let paths = ProjectPaths::new(&dir.0, "a");
+        let compare = paths.compare("s");
+        let mut state = State {
+            job: Some(JobRef {
+                id: 1,
+                media: PathBuf::from("a.mp4"),
+                paths,
+            }),
+            path: Some(compare.clone()),
+            table: Some(many(1)),
+            load: Load::Ready,
+            writer: Writer {
+                in_flight: true,
+                ..Writer::default()
+            },
+            ..State::default()
+        };
+        apply(
+            &mut state,
+            Action::Pick {
+                id: 1,
+                pick: UserPick::A,
+            },
+        );
+        let _ = update(&mut state, Msg::Back);
+        saver::wait();
+        let back: CompareFile = fsio::load_json(&compare).unwrap();
+        assert_eq!(back.rows[0].user, Some(UserPick::A));
+    }
+
+    #[test]
+    fn filling_the_undecided_rows_is_asked_first() {
+        let mut state = State {
+            table: Some(table(vec![row(1, Some("a"), Some("b"), AiPick::default())])),
+            load: Load::Ready,
+            ..State::default()
+        };
+        let _ = update(&mut state, Msg::AskFill(Side::A));
+        assert_eq!(state.confirm_fill, Some(Side::A));
+        assert_eq!(state.table.as_ref().unwrap().undecided(), 1);
+        let _ = update(&mut state, Msg::CancelFill);
+        assert_eq!(state.confirm_fill, None);
+        let _ = update(&mut state, Msg::FillUndecided(Side::A));
+        assert_eq!(state.table.as_ref().unwrap().undecided(), 0);
     }
 
     #[test]
