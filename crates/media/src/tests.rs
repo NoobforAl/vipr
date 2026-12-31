@@ -120,6 +120,10 @@ struct Change<'a> {
     title: Option<&'a str>,
     /// Titles of the audio tracks, in order.
     track_titles: &'a [&'a str],
+    /// Seconds to add to the times of a packet of this kind at this time.
+    retime: Option<&'a dyn Fn(ffi::AVMediaType, f64) -> f64>,
+    /// Retime only when a packet is shown, leaving the decoding order as it was.
+    shown_only: bool,
 }
 
 /// Copy a file's packets into a new one, changing what describes it.
@@ -202,6 +206,18 @@ fn remux(from: &Path, to: &Path, format: &str, change: Change) {
     while input.read(&mut packet).unwrap() {
         let index = packet.stream_index as usize;
         let time_base = input.stream(index).time_base;
+        if let Some(retime) = change.retime {
+            let at = ff::seconds(packet.dts, time_base);
+            let add = ff::rescale(
+                (retime(input.kind(index), at) * 1e6) as i64,
+                ff::MICROS,
+                time_base,
+            );
+            packet.pts += add;
+            if !change.shown_only {
+                packet.dts += add;
+            }
+        }
         muxer.write(&mut packet, index, time_base).unwrap();
     }
     muxer.finish().unwrap();
@@ -1933,4 +1949,158 @@ fn burned_in_words_keep_their_shape_on_pixels_that_are_not_square() {
         Picture::from_png(&preview_frame(&wide, 0.1, &dir.path("words.ass"), 1024).unwrap());
     let luma: Vec<u8> = still.rgb.as_chunks::<3>().0.iter().map(|p| p[1]).collect();
     close(lit_box(&luma, still.width, still.height), want, "preview");
+}
+
+// ------------------------------------------------------------------- times that can't be trusted
+
+/// A time no recording is this long, seconds.
+const ABSURD: f64 = 1e7;
+
+/// A three second clip whose packets have their times changed.
+fn retimed(
+    dir: &Folder,
+    name: &str,
+    shown_only: bool,
+    retime: &dyn Fn(ffi::AVMediaType, f64) -> f64,
+) -> PathBuf {
+    let plain = dir.path("plain.mp4");
+    if !plain.exists() {
+        black(&plain, 3.0);
+    }
+    let out = dir.path(name);
+    let change = Change {
+        retime: Some(retime),
+        shown_only,
+        ..Change::default()
+    };
+    remux(&plain, &out, "matroska", change);
+    out
+}
+
+const SOUND: ffi::AVMediaType = ffi::AVMediaType::AVMEDIA_TYPE_AUDIO;
+const PICTURE: ffi::AVMediaType = ffi::AVMediaType::AVMEDIA_TYPE_VIDEO;
+
+/// Seconds of sound the player would get, giving up long past the limit.
+fn sound_length(path: &Path) -> f64 {
+    let mut reader = AudioReader::open(path, 0.0, 8_000, 1, &Cancel::new()).unwrap();
+    let (mut piece, mut all) = (vec![0.0; 8_000], 0);
+    loop {
+        let n = reader.read(&mut piece).unwrap();
+        all += n;
+        assert!(all < 8_000 * 5_000, "the silence does not end");
+        if n == 0 {
+            return all as f64 / 8_000.0;
+        }
+    }
+}
+
+/// Pictures the player would get, giving up long past the limit.
+fn picture_count(path: &Path) -> usize {
+    let mut reader = VideoReader::open(path, 0.0, format(16, 16), &Cancel::new()).unwrap();
+    let mut frame = vec![0; reader.frame_len()];
+    let mut all = 0;
+    while reader.read(&mut frame).unwrap() {
+        all += 1;
+        assert!(all < 30 * 5_000, "the pictures do not end");
+    }
+    all
+}
+
+#[test]
+fn a_stream_claiming_an_absurd_start_is_not_waited_for() {
+    let dir = Folder::new("absurd start");
+    let subs = dir.path("s.ass");
+    std::fs::write(&subs, ass("NOW", "0:00:00.00", "0:00:05.00")).unwrap();
+    for (name, kind) in [("sound.mkv", SOUND), ("picture.mkv", PICTURE)] {
+        let odd = retimed(&dir, name, false, &|k, _| {
+            if k == kind { ABSURD } else { 0.0 }
+        });
+        near(sound_length(&odd), 3.0, 0.2);
+        near(picture_count(&odd) as f64, 90.0, 3.0);
+        let speech = decode_to_mono_16k(&odd, &Cancel::new()).unwrap();
+        near(speech.len() as f64 / 16_000.0, 3.0, 0.2);
+        preview_frame(&odd, 0.5, &subs, 64).unwrap();
+
+        let cuts = || Filters::Cuts {
+            video: None,
+            parts: vec![(0.0, Some(1.5)), (2.0, None)],
+        };
+        for (out, filters, length) in [("whole", whole(), 3.0), ("cut", cuts(), 2.5)] {
+            let out = dir.path(&format!("{out} {name}.mp4"));
+            convert(&odd, &out, "mp4", Some(X264), filters);
+            near(duration(&out), length, 0.3);
+        }
+    }
+}
+
+#[test]
+fn one_wild_timestamp_does_not_lose_what_follows() {
+    let dir = Folder::new("wild");
+    for (name, kind) in [("sound.mkv", SOUND), ("picture.mkv", PICTURE)] {
+        let odd = retimed(&dir, name, true, &|k, at| {
+            let wild = k == kind && (1.0..1.02).contains(&at);
+            if wild { ABSURD } else { 0.0 }
+        });
+        near(sound_length(&odd), 3.0, 0.3);
+        near(picture_count(&odd) as f64, 90.0, 5.0);
+    }
+}
+
+/// Jumps that are each believable must not add up to more than one that isn't.
+#[test]
+fn many_jumps_together_stay_under_the_limit() {
+    let dir = Folder::new("jumps");
+    // a thousand seconds further on at every quarter second
+    let jumps = |at: f64| (at / 0.25).floor() * 1_000.0;
+    let sound = retimed(&dir, "sound.mkv", false, &|k, at| {
+        if k == SOUND { jumps(at) } else { 0.0 }
+    });
+    near(sound_length(&sound), 3_003.0, 5.0);
+    let picture = retimed(&dir, "picture.mkv", false, &|k, at| {
+        if k == PICTURE { jumps(at) } else { 0.0 }
+    });
+    near(picture_count(&picture) as f64 / 30.0, 3_003.0, 5.0);
+}
+
+/// A gap within the limit is filled, but piece by piece as it is taken, never all at once.
+#[test]
+fn a_long_gap_is_made_only_as_it_is_taken() {
+    let dir = Folder::new("long gap");
+    for (name, kind) in [("sound.mkv", SOUND), ("picture.mkv", PICTURE)] {
+        let late = retimed(&dir, name, false, &|k, _| {
+            if k == kind { 3_000.0 } else { 0.0 }
+        });
+        let cancel = Cancel::new();
+        let mut source = Source::open_at(&late, 0.0, &cancel, |input| {
+            Ok(match kind {
+                SOUND => vec![input.audio_streams()[0]],
+                _ => vec![input.video_streams()[0]],
+            })
+        })
+        .unwrap();
+        source.stand_in = true;
+        for _ in 0..100 {
+            let Some(Event::Frame(_, frame)) = source.next().unwrap() else {
+                panic!("{name} ended in the gap");
+            };
+            assert!(frame.nb_samples <= 4096);
+            assert!(source.waiting() <= 4, "{}", source.waiting());
+        }
+        cancel.cancel();
+        assert!(matches!(source.next(), Err(Error::Cancelled)));
+    }
+}
+
+/// Seeking deep into a long recording is not a gap in it.
+#[test]
+fn a_still_from_past_the_first_hour_is_found() {
+    let dir = Folder::new("past the hour");
+    // 75 minutes, a picture every nine seconds
+    let long = dir.path("long.mp4");
+    let graph = "color=c=black:size=320x180:rate=1/9:duration=4500[v]";
+    generate(&long, "mp4", Some(x264()), aac(), graph);
+    let subs = dir.path("s.ass");
+    std::fs::write(&subs, ass("LATE", "1:06:00.00", "1:08:00.00")).unwrap();
+    let still = Picture::from_png(&preview_frame(&long, 4_000.0, &subs, 320).unwrap());
+    assert!(still.bright() > 500, "{}", still.bright());
 }

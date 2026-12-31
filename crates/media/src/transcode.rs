@@ -7,7 +7,8 @@ use std::ptr;
 use ffmpeg_next::ffi;
 
 use crate::ff::{
-    self, CodecContext, Dict, Frame, Input, MICROS, Packet, rational, rescale, seconds,
+    self, CodecContext, Dict, Frame, Input, MAX_GAP_SECS, MICROS, Packet, rational, rescale,
+    seconds,
 };
 use crate::graph::{self, Graph, Kind, Pad, Pull, Shape};
 use crate::job::{AudioTracks, EncoderSettings, Export, Filters, SubtitleTrack};
@@ -172,7 +173,7 @@ struct Output {
 
 impl Output {
     /// Take one filtered frame: fit it to the output's timing and encode it.
-    fn frame(&mut self, mut frame: Frame, muxer: &mut Muxer) -> Result<()> {
+    fn frame(&mut self, mut frame: Frame, muxer: &mut Muxer, cancel: &Cancel) -> Result<()> {
         let time_base = self.encoder.time_base;
         if frame.pts != ffi::AV_NOPTS_VALUE {
             frame.pts = rescale(frame.pts, self.time_base, time_base);
@@ -201,14 +202,17 @@ impl Output {
             if slot < next {
                 return Ok(());
             }
-            // a jump of more than an hour's frames is left as a gap
-            if slot - next < i64::from(time_base.den / time_base.num.max(1)) * 3600 {
+            // a jump of more frames than the limit holds is left as a gap
+            if slot - next < i64::from(time_base.den / time_base.num.max(1)) * MAX_GAP_SECS {
                 gap = video.previous.take().map(|previous| (previous, next));
             }
         }
         video.next = Some(slot + 1);
         if let Some((mut previous, mut at)) = gap {
             while at < slot {
+                if cancel.is_cancelled() {
+                    return Err(Error::Cancelled);
+                }
                 previous.pts = at;
                 self.encode(Some(&previous), muxer)?;
                 at += 1;
@@ -614,16 +618,16 @@ pub(crate) fn export(job: &Export, cancel: &Cancel, progress: &mut dyn FnMut(f64
         wanted.sort_unstable();
         wanted.dedup();
         let origin = -input.start_time();
-        sources.push(Source::new(input, &wanted, origin, cancel)?);
+        let mut source = Source::new(input, &wanted, origin, cancel)?;
+        // a graph that restarts the clock of each part needs the time before a late picture filled
+        source.stand_in = !matches!(job.filters, Filters::Direct { .. });
+        sources.push(source);
     }
 
     // set up each graph input for its stream's first frame
     let wanted: Vec<(usize, usize)> = asked.iter().map(|a| (a.0, a.1)).collect();
     let first = first_frames(&mut sources, &wanted)?;
     let mut feeds = Vec::new();
-    // pictures that only start after their file does, where the graph restarts the clock of each part
-    let restarts = !matches!(job.filters, Filters::Direct { .. });
-    let mut late = Vec::new();
     let mut colors = None;
     let mut input_rate = None;
     for ((file, stream, kind, pad), first) in asked.into_iter().zip(first) {
@@ -669,12 +673,7 @@ pub(crate) fn export(job: &Export, cancel: &Cancel, progress: &mut dyn FnMut(f64
                 }));
                 before
             }
-            // silence for a gap before the first sample, or in the middle: the sound stays at its time also
-            // where the clock restarts, and in files and players that keep no times
-            Kind::Audio => vec![(
-                "aresample",
-                vec![("async", "1".to_string()), ("first_pts", "0".to_string())],
-            )],
+            Kind::Audio => Vec::new(),
         };
         let filter = graph.source(&shape, time_base)?;
         let last = graph.chain(filter, &before)?;
@@ -689,31 +688,11 @@ pub(crate) fn export(job: &Export, cancel: &Cancel, progress: &mut dyn FnMut(f64
             closed: false,
             convert: Converter::new(),
         });
-        if let Some(first) = first
-            && kind == Kind::Video
-            && restarts
-            && first.pts >= first.duration.max(1)
-        {
-            late.push((feeds.len() - 1, first));
-        }
     }
 
     // the outputs, converted to what the encoders take
     let sinks = connect_outputs(job, &mut graph, pads_out, sources.first().map(|s| &s.input))?;
     graph.configure()?;
-    // the first picture stands in for the gap before it
-    for (feed, mut picture) in late {
-        graph::drop_matrix(&mut picture);
-        let (step, end) = (picture.duration.max(1), picture.pts);
-        // a broken clock is not worth that many pictures
-        if end / step > 100_000 {
-            continue;
-        }
-        for at in 0..(end + step - 1) / step {
-            picture.pts = at * step;
-            graph.push(feeds[feed].filter, &picture)?;
-        }
-    }
 
     let mut muxer = Muxer::new(&job.format, &job.output)?;
     let global_header = muxer.wants_global_header();
@@ -843,7 +822,7 @@ pub(crate) fn export(job: &Export, cancel: &Cancel, progress: &mut dyn FnMut(f64
                 match graph.pull(output.sink, &mut spare, false)? {
                     Pull::Frame => {
                         let frame = std::mem::replace(&mut spare, Frame::new());
-                        output.frame(frame, &mut muxer)?;
+                        output.frame(frame, &mut muxer, cancel)?;
                     }
                     Pull::End => {
                         output.encode(None, &mut muxer)?;

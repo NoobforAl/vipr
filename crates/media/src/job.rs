@@ -115,9 +115,10 @@ pub struct SubtitleTrack {
 ///
 /// Done without asking: pictures are turned upright, video is made `yuv420p` (an odd width or height loses its
 /// last column or row), one recording keeps its stored size and pixel shape while joined ones are made of square
-/// pixels, subtitles burned in are drawn in proportion either way, sound is converted to what the encoder takes and silence
-/// fills a gap before it, the first input's metadata (and, with one input, its chapters) are copied, MP4 and MOV
-/// start with their index (`faststart`) and tag H.265 as `hvc1`.
+/// pixels, subtitles burned in are drawn in proportion either way, sound is converted to what the encoder takes and
+/// silence fills its gaps (a stream claiming more than an hour of them has the rest closed up), the first input's
+/// metadata (and, with one input, its chapters) are copied, MP4 and MOV start with their index (`faststart`) and
+/// tag H.265 as `hvc1`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Export {
     /// The recordings, in the order `[0:...]`, `[1:...]` name them.

@@ -5,7 +5,7 @@ use std::path::Path;
 use engine::audio::TARGET_RATE;
 use ffmpeg_next::ffi;
 
-use crate::ff::{Input, seconds};
+use crate::ff::{Input, MAX_GAP_SECS, seconds};
 use crate::{AudioReader, Cancel, Error};
 
 /// Can FFmpeg decode sound from this file? Opens it and decodes the start of the first audio track, so a file
@@ -66,8 +66,8 @@ fn late_start(path: &Path, cancel: &Cancel) -> usize {
     }
     let late = seconds(stream.start_time, stream.time_base)
         - input.start_time() as f64 / f64::from(ffi::AV_TIME_BASE);
-    // less than a few milliseconds is rounding, more than an hour a broken clock
-    if (0.005..3600.0).contains(&late) {
+    // less than a few milliseconds is rounding, more than the limit a broken clock
+    if (0.005..MAX_GAP_SECS as f64).contains(&late) {
         (late * f64::from(TARGET_RATE)).round() as usize
     } else {
         0

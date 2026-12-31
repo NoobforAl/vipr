@@ -54,6 +54,10 @@ pub(crate) unsafe fn string(text: *const c_char) -> Option<String> {
     })
 }
 
+/// The most time, in all, that a stream may hold nothing and still have it kept and filled in. Times come from the
+/// file, so a broken or hostile one can claim any gap; what goes past this is closed up instead.
+pub(crate) const MAX_GAP_SECS: i64 = 3600;
+
 pub(crate) const fn rational(num: c_int, den: c_int) -> ffi::AVRational {
     ffi::AVRational { num, den }
 }

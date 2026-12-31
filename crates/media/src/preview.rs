@@ -38,6 +38,7 @@ pub fn preview_frame(media: &Path, at: f64, ass_file: &Path, width: u32) -> Resu
     input.seek(at);
     let mut source = Source::new(input, &[stream], origin, &cancel)?;
     let at_micros = (at * f64::from(ffi::AV_TIME_BASE)).round() as i64;
+    source.expect_from(at_micros);
     let frame = loop {
         match source.next()? {
             Some(Event::Frame(s, frame))

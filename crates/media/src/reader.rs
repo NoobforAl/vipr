@@ -308,15 +308,12 @@ impl AudioReader {
             ffi::av_channel_layout_default(&mut layout, i32::from(channels));
             graph::describe_layout(&layout)
         };
-        // `first_pts` puts silence in a gap before the first sample, so the count of samples stays the time
-        let chain = |from: &str| {
-            format!(
-                "atrim=start=0{from},aformat=sample_fmts=flt:sample_rates={rate}:channel_layouts={layout}"
-            )
-        };
-        let padded = format!(",aresample={rate}:async=1:first_pts=0");
+        // the source fills gaps with silence, so the count of samples stays the time
+        let chain = format!(
+            "atrim=start=0,aformat=sample_fmts=flt:sample_rates={rate}:channel_layouts={layout}"
+        );
         Ok(Self {
-            pipe: Pipe::new(source, stream, Kind::Audio, chain(&padded), chain("")),
+            pipe: Pipe::new(source, stream, Kind::Audio, chain.clone(), chain),
             channels: usize::from(channels),
             frame: Frame::new(),
             used: 0,
