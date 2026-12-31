@@ -297,6 +297,8 @@ struct Job {
     shown_progress: f32,
     started: Option<Instant>,
     cancelled: bool,
+    /// The user asked for it to be transcribed: a `Waiting` job without this stays where it is.
+    queued: bool,
     notes: Vec<String>,
     expanded: bool,
     about: pipeline::About,
@@ -328,6 +330,7 @@ impl Job {
             shown_progress: 0.0,
             started: None,
             cancelled: false,
+            queued: false,
             notes: Vec::new(),
             expanded: false,
             about: pipeline::About {
@@ -1236,7 +1239,12 @@ impl App {
         if self.running.is_some() || jobs::busy(&self.queue) {
             return Task::none();
         }
-        let Some(idx) = self.jobs.iter().position(|j| j.state == JobState::Waiting) else {
+        // only what the user asked for: this also runs after a translation, an export or finding chapters
+        let Some(idx) = self
+            .jobs
+            .iter()
+            .position(|j| j.queued && j.state == JobState::Waiting)
+        else {
             return self.start_queued();
         };
         let (Some(asr), Some(vad)) = (self.model_path(Role::Asr), self.model_path(Role::Vad))
@@ -1277,6 +1285,7 @@ impl App {
         job.shown_progress = 0.0;
         job.started = Some(Instant::now());
         job.cancelled = false;
+        job.queued = false;
         job.notes.clear();
         job.error = None;
         job.expanded = false;
@@ -1303,6 +1312,13 @@ impl App {
             ));
         }
         Task::run(job_stream(input), move |ev| Message::JobEvent(id, ev))
+    }
+
+    /// Cancel stops the whole queue: the recordings still waiting need Start again.
+    fn stop_queue(&mut self) {
+        for job in &mut self.jobs {
+            job.queued = false;
+        }
     }
 
     fn start_download(&mut self, id: &str) -> Task<Message> {
@@ -1451,6 +1467,7 @@ impl App {
                     if let Some(j) = self.job_mut(id) {
                         j.cancelled = true;
                     }
+                    self.stop_queue();
                     pipeline::request_cancel();
                 }
                 Task::none()
@@ -1510,6 +1527,11 @@ impl App {
             Message::FilesChecked(results) => {
                 let mut skipped: Vec<String> = Vec::new();
                 let mut added: Vec<u64> = Vec::new();
+                // files added while a transcription runs join the queue, unless it is being cancelled
+                let queued = self
+                    .running
+                    .and_then(|id| self.job(id))
+                    .is_some_and(|j| !j.cancelled);
                 for (f, verdict) in results {
                     let name = match file_name(&f) {
                         name if name.is_empty() => clean_separators(&f.display().to_string()),
@@ -1523,7 +1545,9 @@ impl App {
                             let size = std::fs::metadata(&f).map(|m| m.len()).unwrap_or(0);
                             let id = self.next_id;
                             self.next_id += 1;
-                            self.jobs.push(Job::new(id, f, size));
+                            let mut job = Job::new(id, f, size);
+                            job.queued = queued;
+                            self.jobs.push(job);
                             added.push(id);
                         }
                         engine::audio::Probe::NeedsFfmpeg => {
@@ -1660,6 +1684,7 @@ impl App {
                     if matches!(j.state, JobState::Failed) {
                         j.state = JobState::Waiting;
                     }
+                    j.queued = j.state == JobState::Waiting;
                 }
                 self.auto_open = self.page == Page::Home && !self.settings_open;
                 self.start_next()
@@ -1965,6 +1990,7 @@ impl App {
             Message::SaveNames => {
                 if let Page::Transcript(id) = self.page {
                     let edits = self.name_edits.clone();
+                    let mut failed = None;
                     if let Some(j) = self.job_mut(id)
                         && let Some(t) = j.transcript.as_mut()
                     {
@@ -1974,8 +2000,11 @@ impl App {
                             }
                         }
                         if let Some(paths) = &j.paths {
-                            let _ = pipeline::write_outputs(t, &paths.dir, &paths.stem);
+                            failed = pipeline::write_outputs(t, &paths.dir, &paths.stem).err();
                         }
+                    }
+                    if let Some(e) = failed {
+                        self.alert(&tr!("The speaker names could not be saved: {e}"));
                     }
                 }
                 Task::none()
@@ -4977,6 +5006,52 @@ mod tests {
             latin_key(named.clone(), Physical::Code(Code::Escape)),
             named
         );
+    }
+
+    #[test]
+    fn only_recordings_the_user_started_are_transcribed() {
+        let (mut app, _) = App::new();
+        app.jobs.push(Job::new(1, "a.mp4".into(), 1));
+        // what a translation, an export or finding chapters does as it is queued and when it ends
+        let _ = app.start_next();
+        assert!(app.running.is_none());
+        assert!(app.jobs[0].state == JobState::Waiting);
+
+        // after Cancel the rest of the queue needs Start again
+        app.jobs[0].queued = true;
+        app.stop_queue();
+        let _ = app.start_next();
+        assert!(app.running.is_none());
+        assert!(app.jobs[0].state == JobState::Waiting);
+    }
+
+    #[test]
+    fn speaker_names_that_cannot_be_saved_raise_an_alert() {
+        let (mut app, _) = App::new();
+        // a result folder that is in fact a file cannot be written into
+        let blocker = std::env::temp_dir().join(format!("vipr-main-names-{}", std::process::id()));
+        std::fs::write(&blocker, b"x").unwrap();
+        let mut job = Job::new(1, "a.mp4".into(), 1);
+        job.state = JobState::Done;
+        job.transcript = Some(
+            serde_json::from_value(serde_json::json!({
+                "version": 1, "source": "a.mp4", "language": "en", "audio_seconds": 1.0,
+                "speakers": [{"id": 0, "name": "Speaker 1"}],
+                "utterances": []
+            }))
+            .unwrap(),
+        );
+        job.paths = Some(ProjectPaths::new(&blocker, "a"));
+        app.jobs.push(job);
+        app.page = Page::Transcript(1);
+        app.name_edits = vec!["Sam".into()];
+        let before = app.notices.len();
+
+        let _ = app.update(Message::SaveNames);
+
+        let _ = std::fs::remove_file(&blocker);
+        assert_eq!(app.notices.len(), before + 1);
+        assert!(app.notices.last().is_some_and(|n| n.expires.is_none()));
     }
 
     #[test]

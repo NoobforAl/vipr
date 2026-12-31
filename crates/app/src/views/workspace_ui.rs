@@ -294,15 +294,7 @@ impl App {
             let _ = workspace::remove_temporary(old, &root);
         }
         // folders of projects that never got a clip
-        if let Ok(read) = std::fs::read_dir(&root) {
-            let kept: HashSet<&Path> = found.iter().map(|(p, _)| p.as_path()).collect();
-            for e in read.flatten() {
-                let file = e.path().join(format!("untitled.{0}", workspace::EXTENSION));
-                if !kept.contains(file.as_path()) {
-                    let _ = workspace::remove_temporary(&file, &root);
-                }
-            }
-        }
+        workspace::remove_empty_temporary(&root);
         self.workspace.restorable = found.first().map(|(p, w)| (p.clone(), w.clips.len()));
     }
 
@@ -495,6 +487,7 @@ impl App {
         if missing.is_empty() {
             return Task::none();
         }
+        // a clip can be asked for again before it has arrived (Undo, reorder): see `ws_add_loaded`
         let project = (!open.temporary()).then(|| open.path.clone());
         let data = open.data.clone();
         let generation = self.workspace.generation;
@@ -508,6 +501,10 @@ impl App {
 
     fn ws_add_loaded(&mut self, loads: Vec<ClipLoad>) {
         for load in loads {
+            // asked for twice, or the recording was added by hand meanwhile: one row per clip
+            if self.jobs.iter().any(|j| j.clip == Some(load.clip)) {
+                continue;
+            }
             let Some(clip) = self
                 .workspace
                 .open
@@ -633,6 +630,8 @@ impl App {
             )
             .into());
         }
+        // queued saves and log lines still go to the old place, so they have to land before anything moves
+        saver::wait();
         let Some(open) = self.workspace.open.as_mut() else {
             return Ok(());
         };
@@ -645,7 +644,13 @@ impl App {
         data.save(&path).map_err(|e| e.to_string())?;
         open.data = data;
         if path != old {
-            let _ = open.log.move_to(&workspace::history_path(&path));
+            // an unsaved project's log goes with it; a named one keeps its own
+            let history = workspace::history_path(&path);
+            let _ = if was_temporary {
+                open.log.move_to(&history)
+            } else {
+                open.log.copy_to(&history)
+            };
             // the known voices go with the project; a library already at the new place is left alone
             if !was_temporary
                 && let Ok(voices) = VoiceLibrary::load(&old)
@@ -867,6 +872,7 @@ impl App {
                     return Task::none();
                 }
                 let current = self.ws_open().data.clone();
+                let next_id = current.next_id;
                 let step = if redo {
                     self.workspace.undo.redo(current)
                 } else {
@@ -875,12 +881,17 @@ impl App {
                 let Some((what, state)) = step else {
                     return Task::none();
                 };
-                self.ws_open().data = state;
+                let open = self.ws_open();
+                open.data = state;
+                // ids are never given out twice: a transcription still running holds on to its clip's
+                open.data.next_id = open.data.next_id.max(next_id);
                 self.workspace.renaming = None;
                 let kind = if redo { Kind::Redone } else { Kind::Undone };
                 self.ws_log(Entry::new(kind, what));
+                // the snapshot may predate results, which syncing puts back: save only after that
+                let load = self.ws_sync_jobs();
                 self.ws_persist();
-                self.ws_sync_jobs()
+                load
             }
             Msg::SeqNew => {
                 let open = self.ws_open();
@@ -2218,5 +2229,90 @@ mod tests {
             open("C:/u/untitled-1/untitled.vipr", false, true).title(),
             "Unsaved project"
         );
+    }
+
+    /// Adds a recording to the list as dropping it would, and returns its job id.
+    fn add(app: &mut App, dir: &TestDir, name: &str) -> u64 {
+        let media = dir.0.join(name);
+        std::fs::write(&media, b"x").unwrap();
+        let id = app.next_id;
+        app.next_id += 1;
+        app.jobs.push(Job::new(id, media, 1));
+        app.ws_jobs_added(&[id]);
+        id
+    }
+
+    #[test]
+    fn undo_never_gives_a_clip_id_out_again() {
+        let dir = TestDir::new("ids");
+        let mut app = app_in(&dir);
+        add(&mut app, &dir, "a.mp4");
+        add(&mut app, &dir, "b.mp4");
+        let removed = app.jobs[1].clip;
+        let _ = app.ws_update(Msg::Undo);
+        assert_eq!(app.jobs.len(), 1);
+        add(&mut app, &dir, "c.mp4");
+        assert_ne!(app.jobs[1].clip, removed);
+    }
+
+    #[test]
+    fn undo_saves_an_unsaved_project_with_its_transcription_results() {
+        let dir = TestDir::new("results");
+        let mut app = app_in(&dir);
+        let a = add(&mut app, &dir, "a.mp4");
+        add(&mut app, &dir, "b.mp4");
+        let paths = engine::project::ProjectPaths::new(dir.0.join("out"), "a");
+        let job = app.job_mut(a).unwrap();
+        job.state = JobState::Done;
+        job.paths = Some(paths.clone());
+        app.ws_job_done(a);
+        // the state before "b" was added doesn't know the result yet
+        let _ = app.ws_update(Msg::Undo);
+        saver::wait();
+        let saved = Workspace::load(&app.workspace.open.as_ref().unwrap().path).unwrap();
+        assert_eq!(saved.clips.len(), 1);
+        assert_eq!(saved.clips[0].result, Some(ResultRef::from(&paths)));
+    }
+
+    #[test]
+    fn clips_that_arrive_twice_make_one_job_each() {
+        let dir = TestDir::new("twice");
+        let file = dir.0.join("P.vipr");
+        let mut w = Workspace::new("P");
+        for name in ["a.mp4", "b.mp4"] {
+            let media = dir.0.join(name);
+            std::fs::write(&media, b"x").unwrap();
+            w.add_clip(&media, 1);
+        }
+        w.save(&file).unwrap();
+        let mut app = app_in(&dir);
+        let _ = app.ws_update(Msg::Loaded(Ok((file, w.clone()))));
+        // reordering before the clips have arrived asks for them a second time
+        let ids: Vec<u64> = w.clips.iter().map(|c| c.id).collect();
+        app.ws_add_loaded(load_clips(None, w.clone(), ids.clone()));
+        app.ws_add_loaded(load_clips(None, w, ids));
+        assert_eq!(order(&app), ["a.mp4", "b.mp4"]);
+    }
+
+    #[test]
+    fn save_as_leaves_a_named_projects_history_with_it() {
+        let dir = TestDir::new("saveas");
+        let old = dir.0.join("Old.vipr");
+        let new = dir.0.join("New.vipr");
+        let mut w = Workspace::new("Old");
+        w.save(&old).unwrap();
+        let mut app = app_in(&dir);
+        let _ = app.ws_update(Msg::Loaded(Ok((old.clone(), w))));
+        app.ws_save_to(new.clone()).unwrap();
+        saver::wait();
+        let kinds = |file: &Path| -> Vec<Kind> {
+            HistoryLog::new(workspace::history_path(file))
+                .tail(10)
+                .iter()
+                .map(|e| e.kind)
+                .collect()
+        };
+        assert_eq!(kinds(&old), [Kind::Opened]);
+        assert_eq!(kinds(&new), [Kind::Opened, Kind::Saved]);
     }
 }

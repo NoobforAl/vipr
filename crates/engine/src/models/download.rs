@@ -146,6 +146,21 @@ impl ModelStore {
         }
         let _ = fs::remove_file(&final_path); // wrong size / hash: start again
 
+        // Everything is here already (stopped before it was moved into place). Asking the server for the rest would
+        // only get a 416.
+        if size_bytes > 0 && fs::metadata(&part).is_ok_and(|m| m.len() == size_bytes) {
+            progress(size_bytes, size_bytes);
+            match sha256 {
+                Some(expected) if sha256_file(&part)? != expected => {
+                    fs::remove_file(&part).map_err(io_err(&part))?;
+                }
+                _ => {
+                    fs::rename(&part, &final_path).map_err(io_err(&final_path))?;
+                    return Ok(final_path);
+                }
+            }
+        }
+
         let client = reqwest::blocking::Client::builder()
             .user_agent(concat!("vipr/", env!("CARGO_PKG_VERSION")))
             .connect_timeout(Duration::from_secs(30))
@@ -292,6 +307,31 @@ mod tests {
             "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
         );
         let _ = fs::remove_file(&p);
+    }
+
+    #[test]
+    fn a_complete_part_file_is_moved_into_place_without_a_request() {
+        let dir = std::env::temp_dir().join(format!("mt_part_test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let store = ModelStore::new(&dir);
+        let (file, part) = (dir.join("m.bin"), dir.join("m.bin.part"));
+        fs::write(&part, b"abc").unwrap();
+        // nothing listens here, so any request would fail
+        let url = "http://127.0.0.1:1/m.bin";
+        let sha = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+
+        let got = store.fetch_file("t", url, &file, 3, Some(sha), None, &mut |_, _| {});
+        assert_eq!(got.unwrap(), file);
+        assert!(file.is_file() && !part.exists());
+
+        // one with the right size and the wrong content is dropped, and downloaded again
+        fs::remove_file(&file).unwrap();
+        fs::write(&part, b"abd").unwrap();
+        let got = store.fetch_file("t", url, &file, 3, Some(sha), None, &mut |_, _| {});
+        assert!(matches!(got, Err(Error::Http(_))));
+        assert!(!file.exists() && !part.exists());
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

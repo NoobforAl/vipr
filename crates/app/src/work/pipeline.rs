@@ -12,7 +12,7 @@
 use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, mpsc};
 
@@ -31,6 +31,7 @@ use engine::subtitles::{
 };
 use engine::transcript::{AsrResult, SpeakerTurn, Transcript};
 use engine::voices::VoiceLibrary;
+use engine::workspace::same_path;
 use serde_json::{Value, json};
 
 #[derive(Clone, Debug, Default)]
@@ -164,6 +165,18 @@ impl Drop for Tracked {
             g.retain(|&p| p != self.0);
         }
     }
+}
+
+/// Lists a just-started child for Cancel. A Cancel that arrived while it was starting could not see it, so the flag is
+/// read again once it is listed: then the child is killed and `None` is returned.
+fn track(child: &mut Child, cancelled: &AtomicBool) -> Option<Tracked> {
+    let tracked = Tracked::new(child.id());
+    if cancelled.load(Ordering::SeqCst) {
+        let _ = child.kill();
+        let _ = child.wait();
+        return None;
+    }
+    Some(tracked)
 }
 
 /// Kill the running worker processes (used by Cancel and when the app closes, so nothing keeps the GPU busy).
@@ -339,7 +352,9 @@ fn run_once(
         retry: true,
         brief: tr!("it could not start").to_string(),
     })?;
-    let tracked = Tracked::new(child.id());
+    let Some(tracked) = track(&mut child, &CANCELLED) else {
+        return Err(Failure::stop("Cancelled".into()));
+    };
     let stdout = child
         .stdout
         .take()
@@ -513,41 +528,78 @@ fn overall_progress(steps: &[(&str, f32)], step: usize, fraction: f32) -> f32 {
     (finished + current * fraction.clamp(0.0, 1.0)) / total
 }
 
-/// Name of a recording's results. `earlier_source` is the file that already has results under the
-/// plain name, if any: meeting.mp4 and meeting.mp3 must not overwrite each other's results, so the
-/// second one gets "meeting (mp3)".
-fn result_stem(path: &Path, earlier_source: Option<&str>) -> String {
+/// The `n`th name to try for a recording's results, from 0: "meeting", "meeting (mp3)", "meeting (mp3 2)", ...
+/// meeting.mp4, meeting.mp3 and a meeting.mp3 from another folder must not overwrite each other's results.
+fn result_stem(path: &Path, n: usize) -> String {
     let stem = path
         .file_stem()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "recording".into());
-    let file_name = path
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
+    let ext = path
+        .extension()
+        .map(|e| e.to_string_lossy().into_owned())
         .unwrap_or_default();
-    if earlier_source.is_some_and(|s| s != file_name) {
-        let ext = path
-            .extension()
-            .map(|e| e.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        return format!("{stem} ({ext})");
+    match n {
+        0 => stem,
+        _ if ext.is_empty() => format!("{stem} ({0})", n + 1),
+        1 => format!("{stem} ({ext})"),
+        _ => format!("{stem} ({ext} {n})"),
     }
-    stem
 }
 
-/// Where a recording's results go: `<out_dir>/<stem>/`, with the stem from [`result_stem`].
+/// Whose results a result folder holds.
+enum Owner {
+    Nobody,
+    This,
+    Other,
+}
+
+fn result_owner(paths: &ProjectPaths, media: &Path) -> Owner {
+    if let Ok(meta) = ProjectMeta::load(&paths.project()) {
+        return if same_path(&meta.media_path, media) {
+            Owner::This
+        } else {
+            Owner::Other
+        };
+    }
+    let transcript = paths.transcript();
+    if !transcript.exists() {
+        return Owner::Nobody;
+    }
+    // results saved without the link to their media know only the file's name
+    let source = std::fs::read_to_string(&transcript)
+        .ok()
+        .and_then(|t| serde_json::from_str::<Value>(&t).ok())
+        .and_then(|v| v.get("source").and_then(Value::as_str).map(str::to_string));
+    match (source, media.file_name()) {
+        (Some(source), Some(name)) if same_path(Path::new(&source), Path::new(name)) => Owner::This,
+        // what cannot be told apart is not written over
+        _ => Owner::Other,
+    }
+}
+
+/// Where a recording's results go: `<out_dir>/<stem>/`. The folder that already holds this recording's results, else
+/// the first free name from [`result_stem`].
 fn result_paths(path: &Path, out_dir: &Path) -> ProjectPaths {
-    let plain_stem = path
-        .file_stem()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "recording".into());
-    let earlier_source =
-        std::fs::read_to_string(out_dir.join(&plain_stem).join(format!("{plain_stem}.json")))
-            .ok()
-            .and_then(|t| serde_json::from_str::<Value>(&t).ok())
-            .and_then(|v| v.get("source").and_then(Value::as_str).map(str::to_string));
-    let stem = result_stem(path, earlier_source.as_deref());
-    ProjectPaths::new(out_dir.join(&stem), stem)
+    let mut free: Option<ProjectPaths> = None;
+    let mut n = 0;
+    loop {
+        let stem = result_stem(path, n);
+        let paths = ProjectPaths::new(out_dir.join(&stem), stem);
+        match result_owner(&paths, path) {
+            Owner::This => return paths,
+            Owner::Other => {}
+            Owner::Nobody => {
+                // past the plain and "(ext)" names, a folder that is not there ends the series
+                let last = n > 0 && !paths.dir.exists();
+                let first = free.get_or_insert(paths);
+                if last {
+                    return first.clone();
+                }
+            }
+        }
+        n += 1;
+    }
 }
 
 /// Terms of a glossary file: one per line or comma separated, `#` starts a comment.
@@ -909,6 +961,8 @@ pub fn run(input: &JobInput, emit: &mut dyn FnMut(Event)) -> Result<(), String> 
             emit(Event::Note(tr!("Text cleanup used {spend}.")));
         }
         match res.and_then(|_| std::fs::read_to_string(&llm_out).map_err(|e| e.to_string())) {
+            // a Cancel stops the whole run, not just this step
+            Err(e) if CANCELLED.load(Ordering::SeqCst) => return Err(e),
             Ok(text) => {
                 let v: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
                 let refined: Vec<(usize, String, Option<usize>)> = v["utterances"]
@@ -1171,7 +1225,9 @@ fn run_ffmpeg(
     let mut child = cmd
         .spawn()
         .map_err(|e| tr!("could not start ffmpeg: {e}"))?;
-    let tracked = Tracked::new(child.id());
+    let Some(tracked) = track(&mut child, &CANCELLED) else {
+        return Err("Cancelled".into());
+    };
     if let Some(stdout) = child.stdout.take() {
         for line in BufReader::new(stdout).lines().map_while(Result::ok) {
             if let Some(done) = line
@@ -1353,12 +1409,58 @@ mod tests {
         assert!(close(overall_progress(&ALL_STEPS, 99, 0.5), 1.0));
     }
 
+    /// Writes the results of `media` where the pipeline would, and returns the stem.
+    fn save_results(media: &Path, out: &Path, link: bool) -> String {
+        let paths = result_paths(media, out);
+        std::fs::create_dir_all(&paths.dir).unwrap();
+        let name = media.file_name().unwrap().to_string_lossy().into_owned();
+        let t = Transcript::build(&name, &empty_asr(), None, &[]);
+        write_outputs(&t, &paths.dir, &paths.stem).unwrap();
+        if link {
+            ProjectMeta::new(media, &paths.stem)
+                .save(&paths.project())
+                .unwrap();
+        }
+        paths.stem
+    }
+
     #[test]
-    fn second_format_of_a_recording_gets_its_own_stem() {
-        let mp3 = Path::new("C:/media/meeting.mp3");
-        assert_eq!(result_stem(mp3, None), "meeting");
-        assert_eq!(result_stem(mp3, Some("meeting.mp3")), "meeting");
-        assert_eq!(result_stem(mp3, Some("meeting.mp4")), "meeting (mp3)");
+    fn recordings_that_share_a_name_get_their_own_result_folders() {
+        let out = TestDir::new("stems");
+        let first = Path::new("C:/a/meeting.mp4");
+        let second = Path::new("C:/b/meeting.mp4");
+        let third = Path::new("C:/c/meeting.mp4");
+        let audio = Path::new("C:/a/meeting.mp3");
+        assert_eq!(save_results(first, &out.0, true), "meeting");
+        assert_eq!(save_results(second, &out.0, true), "meeting (mp4)");
+        assert_eq!(save_results(third, &out.0, true), "meeting (mp4 2)");
+        assert_eq!(save_results(audio, &out.0, true), "meeting (mp3)");
+        // and each finds its own again
+        assert_eq!(result_paths(first, &out.0).stem, "meeting");
+        assert_eq!(result_paths(second, &out.0).stem, "meeting (mp4)");
+        assert_eq!(result_paths(third, &out.0).stem, "meeting (mp4 2)");
+        assert_eq!(result_paths(audio, &out.0).stem, "meeting (mp3)");
+        // also once an earlier folder is gone
+        std::fs::remove_dir_all(out.0.join("meeting")).unwrap();
+        assert_eq!(result_paths(second, &out.0).stem, "meeting (mp4)");
+        assert_eq!(result_paths(first, &out.0).stem, "meeting");
+    }
+
+    #[test]
+    fn results_without_a_media_link_are_known_by_the_file_name() {
+        let out = TestDir::new("unlinked");
+        assert_eq!(
+            save_results(Path::new("C:/a/meeting.mp4"), &out.0, false),
+            "meeting"
+        );
+        assert_eq!(
+            result_paths(Path::new("C:/a/meeting.mp4"), &out.0).stem,
+            "meeting"
+        );
+        assert_eq!(
+            result_paths(Path::new("C:/a/meeting.mp3"), &out.0).stem,
+            "meeting (mp3)"
+        );
     }
 
     #[test]
@@ -1366,7 +1468,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("vipr-pipeline-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let media = Path::new("C:/media/meeting.mp3");
-        let stem = result_stem(media, Some("meeting.mp4"));
+        let stem = result_stem(media, 1);
         let t = Transcript::build("meeting.mp3", &empty_asr(), None, &[]);
         let first = write_outputs(&t, &dir, &stem).unwrap();
         let paths = ProjectPaths::new(&dir, stem);
@@ -1914,6 +2016,33 @@ mod tests {
         keep_saved_audio(&mut a);
         assert_eq!(a, ["--audio", "in.mp4", "--beam", "1"]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_cancel_that_came_while_a_process_was_starting_still_kills_it() {
+        let start = || {
+            let (program, args): (&str, &[&str]) = if cfg!(windows) {
+                ("ping", &["-n", "30", "127.0.0.1"])
+            } else {
+                ("sleep", &["30"])
+            };
+            Command::new(program)
+                .args(args)
+                .stdout(Stdio::null())
+                .spawn()
+                .unwrap()
+        };
+
+        let mut child = start();
+        assert!(track(&mut child, &AtomicBool::new(true)).is_none());
+        assert!(child.try_wait().unwrap().is_some());
+
+        let mut child = start();
+        let tracked = track(&mut child, &AtomicBool::new(false));
+        let still_running = child.try_wait().unwrap().is_none();
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(tracked.is_some() && still_running);
     }
 
     #[test]

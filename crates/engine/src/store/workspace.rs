@@ -429,6 +429,24 @@ pub fn temporary_projects(root: &Path) -> Vec<(PathBuf, Workspace)> {
     found
 }
 
+/// Deletes the folders under `root` of unsaved projects that hold nothing: no project file, or one without clips.
+/// A project file that cannot be read is kept, as the user's work may still be in it.
+pub fn remove_empty_temporary(root: &Path) {
+    let Ok(read) = std::fs::read_dir(root) else {
+        return;
+    };
+    for e in read.flatten() {
+        let file = e.path().join(format!("untitled.{EXTENSION}"));
+        let empty = match Workspace::load(&file) {
+            Ok(w) => w.clips.is_empty(),
+            Err(_) => matches!(file.try_exists(), Ok(false)),
+        };
+        if empty {
+            let _ = remove_temporary(&file, root);
+        }
+    }
+}
+
 /// Deletes a temporary project's folder. Does nothing for anything [`is_temporary`] doesn't accept, so a
 /// folder of the user's can never be deleted by mistake.
 pub fn remove_temporary(project_file: &Path, root: &Path) -> Result<()> {
@@ -493,10 +511,11 @@ fn move_item<T>(items: &mut Vec<T>, is: impl Fn(&T) -> bool, by: isize) -> bool 
     true
 }
 
-/// Windows paths compare without regard to case.
-fn same_path(a: &Path, b: &Path) -> bool {
+/// Whether two paths are written the same: Windows paths compare without regard to case or the kind of slash.
+pub fn same_path(a: &Path, b: &Path) -> bool {
     if cfg!(windows) {
-        a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase()
+        let key = |p: &Path| p.to_string_lossy().to_lowercase().replace('/', "\\");
+        key(a) == key(b)
     } else {
         a == b
     }
@@ -736,6 +755,27 @@ mod tests {
         touch(&keep);
         remove_temporary(&keep, &dir.0).unwrap();
         assert!(keep.exists());
+    }
+
+    #[test]
+    fn only_unsaved_projects_that_hold_nothing_are_cleared_away() {
+        let dir = TestDir::new("clear");
+        let file = |n: u32| dir.0.join(format!("untitled-{n}/untitled.{EXTENSION}"));
+        // damaged, without clips, without a project file, with a clip
+        std::fs::create_dir_all(file(1).parent().unwrap()).unwrap();
+        std::fs::write(file(1), b"{ cut off").unwrap();
+        Workspace::new("").save(&file(2)).unwrap();
+        touch(&history_path(&file(3)));
+        let mut w = Workspace::new("");
+        w.add_clip(Path::new("/a.mp4"), 1);
+        w.save(&file(4)).unwrap();
+
+        remove_empty_temporary(&dir.0);
+
+        assert!(file(1).exists(), "work may still be in it");
+        assert!(!file(2).parent().unwrap().exists());
+        assert!(!file(3).parent().unwrap().exists());
+        assert!(file(4).exists());
     }
 
     #[test]

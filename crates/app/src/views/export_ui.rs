@@ -1,11 +1,12 @@
 //! The export dialog: what to make, in which format, how, and with which subtitles. A summary line says what will
 //! come out before anything runs.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::kbutton::button;
 use engine::cuts::{self, Cut, CutsFile};
 use engine::style::{Align, Place, SubtitleStyle};
+use engine::workspace::same_path;
 use iced::widget::{Column, image, scrollable, slider, space};
 use iced::{Alignment, Element, Length, Task};
 
@@ -227,11 +228,11 @@ pub fn update(state: &mut State, msg: Msg) -> (Task<Msg>, Out) {
                 return (Task::none(), Out::None);
             };
             let path = path.with_extension(state.options.extension());
-            let replaces_a_recording = match &state.sequence {
-                Some((_, items)) => items.iter().any(|i| i.media == path),
-                None => path == job.media,
+            let replaces = match &state.sequence {
+                Some((_, items)) => replaces_a_recording(&path, items.iter().map(|i| &*i.media)),
+                None => replaces_a_recording(&path, [&*job.media]),
             };
-            if replaces_a_recording {
+            if replaces {
                 state.error = Some(
                     tr!("The export can't replace the recording itself. Choose another name.")
                         .into(),
@@ -258,6 +259,11 @@ pub fn update(state: &mut State, msg: Msg) -> (Task<Msg>, Out) {
     }
     state.options.fix();
     (Task::none(), Out::None)
+}
+
+/// Whether writing to `out` would write over one of `recordings`: on Windows REC001.MP4 and REC001.mp4 are one file.
+fn replaces_a_recording<'a>(out: &Path, recordings: impl IntoIterator<Item = &'a Path>) -> bool {
+    recordings.into_iter().any(|media| same_path(media, out))
 }
 
 /// A name to start the save dialog with, without its ending.
@@ -978,6 +984,18 @@ mod tests {
         let mut s = State::default();
         open(&mut s, job(), (None, SubtitleStyle::default()), 600.0, true);
         s
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_name_that_differs_only_in_case_still_counts_as_the_recording() {
+        let media = [Path::new(r"C:\rec\REC001.MP4")];
+        assert!(replaces_a_recording(Path::new(r"C:\rec\REC001.mp4"), media));
+        assert!(replaces_a_recording(Path::new("c:/Rec/rec001.mp4"), media));
+        assert!(!replaces_a_recording(
+            Path::new(r"C:\rec\REC002.mp4"),
+            media
+        ));
     }
 
     #[test]

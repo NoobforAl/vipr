@@ -408,10 +408,17 @@ pub fn to_vtt(cues: &[Cue]) -> String {
             "{} --> {}\n{}\n\n",
             stamp(c.start, false),
             stamp(c.end, false),
-            c.text
+            escape_vtt(&c.text)
         ));
     }
     out
+}
+
+/// WebVTT reads `<` as the start of a tag and `&` as the start of a character reference. `subparse` turns these back.
+fn escape_vtt(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
 }
 
 #[cfg(test)]
@@ -547,6 +554,25 @@ mod tests {
             to_vtt(&cues),
             "WEBVTT\n\n01:01:01.500 --> 01:01:03.250\nHello\nthere\n\n"
         );
+    }
+
+    #[test]
+    fn vtt_escapes_its_special_characters_and_reads_them_back() {
+        let text = "Tom & Jerry <3\n&amp; a <i>literal</i> --> tag";
+        let cues = vec![Cue {
+            start: 1.0,
+            end: 2.0,
+            text: text.into(),
+            speaker: 0,
+            utterance: 0,
+        }];
+        let file = to_vtt(&cues);
+        assert!(file.ends_with(
+            "\nTom &amp; Jerry &lt;3\n&amp;amp; a &lt;i&gt;literal&lt;/i&gt; --&gt; tag\n\n"
+        ));
+        let back = crate::subparse::parse(&file);
+        assert_eq!(back.cues.len(), 1);
+        assert_eq!(back.cues[0].text, text);
     }
 
     #[test]

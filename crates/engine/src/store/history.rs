@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde::{Deserialize, Serialize};
 
+use crate::workspace::same_path;
 use crate::{Error, Result, io_err};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -143,21 +144,51 @@ impl HistoryLog {
         read_entries(&self.path, n)
     }
 
-    /// Moves the log along with its project (Save As of a temporary project). A missing log is fine.
+    /// Moves the log along with its project (Save As of a temporary project). A missing log is fine. A log already at
+    /// `path` is never replaced: this one's lines are added to its end.
     pub fn move_to(&mut self, path: &Path) -> Result<()> {
-        if self.path.exists() && self.path != path {
-            if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
-                std::fs::create_dir_all(dir).map_err(io_err(dir))?;
-            }
-            if std::fs::rename(&self.path, path).is_err() {
-                // another drive: copy, then keep appending to the copy
-                std::fs::copy(&self.path, path).map_err(io_err(path))?;
-                let _ = std::fs::remove_file(&self.path);
-            }
+        let old = std::mem::replace(&mut self.path, path.to_path_buf());
+        if !old.exists() || same_path(&old, path) {
+            return Ok(());
         }
-        self.path = path.to_path_buf();
+        make_parent(path)?;
+        if path.exists() {
+            let text = std::fs::read(&old).map_err(io_err(&old))?;
+            let mut file = OpenOptions::new()
+                .append(true)
+                .open(path)
+                .map_err(io_err(path))?;
+            // a new line first, in case the last one there was cut short; blank lines are skipped
+            file.write_all(b"\n")
+                .and_then(|()| file.write_all(&text))
+                .map_err(io_err(path))?;
+        } else if std::fs::rename(&old, path).is_ok() {
+            return Ok(());
+        } else {
+            // another drive: copy, then keep appending to the copy
+            std::fs::copy(&old, path).map_err(io_err(path))?;
+        }
+        let _ = std::fs::remove_file(&old);
         Ok(())
     }
+
+    /// Gives a named project saved under another name its own copy of the log; the old one stays where it is. A log
+    /// already at `path` is left as it is and continued.
+    pub fn copy_to(&mut self, path: &Path) -> Result<()> {
+        let old = std::mem::replace(&mut self.path, path.to_path_buf());
+        if old.exists() && !path.exists() {
+            make_parent(path)?;
+            std::fs::copy(&old, path).map_err(io_err(path))?;
+        }
+        Ok(())
+    }
+}
+
+fn make_parent(path: &Path) -> Result<()> {
+    if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
+        std::fs::create_dir_all(dir).map_err(io_err(dir))?;
+    }
+    Ok(())
 }
 
 fn read_entries(path: &Path, n: usize) -> Vec<Entry> {
@@ -335,6 +366,37 @@ mod tests {
         assert!(!from.exists());
         assert_eq!(log.tail(5).len(), 2);
         for p in [from, to] {
+            let _ = std::fs::remove_dir_all(p.parent().unwrap());
+        }
+    }
+
+    #[test]
+    fn a_log_that_is_already_there_is_never_replaced() {
+        let kinds =
+            |log: &HistoryLog| -> Vec<Kind> { log.tail(9).iter().map(|e| e.kind).collect() };
+        let [own, taken, fresh] = ["keep-own", "keep-taken", "keep-fresh"].map(temp_file);
+        let target = HistoryLog::new(&taken);
+        target.append(&Entry::new(Kind::Opened, "")).unwrap();
+
+        // a named project saved under another name keeps its log
+        let mut log = HistoryLog::new(&own);
+        log.append(&Entry::new(Kind::Created, "")).unwrap();
+        log.copy_to(&taken).unwrap();
+        assert_eq!(log.path, taken);
+        assert_eq!(kinds(&target), [Kind::Opened]);
+        let mut log = HistoryLog::new(&own);
+        log.copy_to(&fresh).unwrap();
+        log.append(&Entry::new(Kind::Saved, "")).unwrap();
+        assert_eq!(kinds(&log), [Kind::Created, Kind::Saved]);
+        assert_eq!(kinds(&HistoryLog::new(&own)), [Kind::Created]);
+
+        // a temporary project's log moves, after what is already there
+        let mut log = HistoryLog::new(&own);
+        log.move_to(&taken).unwrap();
+        assert!(!own.exists());
+        assert_eq!(kinds(&log), [Kind::Opened, Kind::Created]);
+
+        for p in [own, taken, fresh] {
             let _ = std::fs::remove_dir_all(p.parent().unwrap());
         }
     }
