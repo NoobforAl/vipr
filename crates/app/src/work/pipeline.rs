@@ -12,7 +12,7 @@
 use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, mpsc};
 
@@ -32,6 +32,7 @@ use engine::subtitles::{
 use engine::transcript::{AsrResult, SpeakerTurn, Transcript};
 use engine::voices::VoiceLibrary;
 use engine::workspace::same_path;
+use media::{EncoderSettings, Job};
 use serde_json::{Value, json};
 
 #[derive(Clone, Debug, Default)]
@@ -237,10 +238,9 @@ fn run_chain(
     log: &Path,
     on_event: &mut dyn FnMut(&Value),
 ) -> Result<Value, String> {
-    let mut args = args.to_vec();
     let mut failed: Vec<&Path> = Vec::new();
     for (i, build) in chain.iter().enumerate() {
-        match run_once(&build.exe, &args, env, log, on_event) {
+        match run_once(&build.exe, args, env, log, on_event) {
             Ok(done) => {
                 // the earlier failures belong to those builds, not to the job: remember them for the next one
                 for exe in failed {
@@ -257,7 +257,6 @@ fn run_chain(
                     return Err(f.message);
                 };
                 failed.push(&build.exe);
-                keep_saved_audio(&mut args);
                 let (from, to, reason) = (build.label(), next.label(), f.brief);
                 on_event(&json!({
                     "event": "fallback",
@@ -267,15 +266,6 @@ fn run_chain(
         }
     }
     Err(tr!("no worker program was found to run").to_string())
-}
-
-/// A second run must not write over the audio the first one saved: speaker detection may be reading it by now.
-fn keep_saved_audio(args: &mut Vec<String>) {
-    if let Some(i) = args.iter().position(|a| a == "--save-audio")
-        && args.get(i + 1).is_some_and(|p| Path::new(p).is_file())
-    {
-        args.drain(i..=i + 1);
-    }
 }
 
 /// A run that ended without a result.
@@ -322,10 +312,6 @@ fn run_once(
     cmd.args(args).stdout(Stdio::piped());
     for (k, v) in env {
         cmd.env(k, v);
-    }
-    // workers are separate programs: hand them the ffmpeg this app found (picked, downloaded or system-wide)
-    if let Some(ff) = engine::audio::find_ffmpeg() {
-        cmd.env("VIPR_FFMPEG", ff);
     }
     match File::create(log) {
         Ok(f) => cmd.stderr(Stdio::from(f)),
@@ -480,12 +466,7 @@ pub(crate) fn s(p: &Path) -> String {
 /// Turn the engine's technical audio errors into something a person can act on (no paths, no jargon).
 fn friendly_error(file: &str, raw: &str) -> String {
     let lower = raw.to_lowercase();
-    if lower.contains("needs ffmpeg") {
-        tr!(
-            "\"{file}\" is in a format ViPr cannot read by itself (for example AVI, WMV, FLV, MPEG-TS, AMR or AC3). \
-             Install ffmpeg or put ffmpeg next to vipr (see Settings > More formats), then add the file again."
-        )
-    } else if lower.contains("ffmpeg could not read") {
+    if lower.contains("ffmpeg could not read") {
         tr!(
             "ffmpeg could not read the sound in \"{file}\". The file may be damaged or have no audio."
         )
@@ -726,6 +707,12 @@ pub fn run(input: &JobInput, emit: &mut dyn FnMut(Event)) -> Result<(), String> 
     // 1. speech to text
     emit(Event::Step(step));
     emit(Event::Detail(tr!("Reading the audio from the file").into()));
+    // the sound as 16 kHz audio, read once for both workers (they need no FFmpeg); removed when this run ends,
+    // however it ends
+    let audio = TempFile(dir.join(format!("{stem}.16k.wav")));
+    let _partial = TempFile(audio.0.with_extension("wav.part"));
+    decode_audio(&input.path, &audio.0, &dir.join("audio.log"))
+        .map_err(|e| friendly_error(&file_name, &e))?;
     let asr_json = dir.join(format!("{stem}.asr.json"));
     let mut args = vec![
         "--model".into(),
@@ -733,7 +720,7 @@ pub fn run(input: &JobInput, emit: &mut dyn FnMut(Event)) -> Result<(), String> 
         "--vad".into(),
         s(&input.vad_model),
         "--audio".into(),
-        s(&input.path),
+        s(&audio.0),
         "--out".into(),
         s(&asr_json),
         "--beam".into(),
@@ -742,21 +729,15 @@ pub fn run(input: &JobInput, emit: &mut dyn FnMut(Event)) -> Result<(), String> 
     if let Some(g) = &input.glossary {
         args.extend(["--glossary".into(), s(g)]);
     }
-    // the speaker step reads the audio ASR already decoded instead of decoding the video a second time;
-    // removed when this run ends, however it ends
-    let shared_audio = diar_exe
-        .as_ref()
-        .map(|_| TempFile(dir.join(format!("{stem}.16k.wav"))));
-    if let Some(a) = &shared_audio {
-        args.extend(["--save-audio".into(), s(&a.0)]);
-    }
-    // the speaker worker, less its --audio; it runs beside transcription (that is mostly the GPU, this the CPU)
+    // the speaker worker; it runs beside transcription (that is mostly the GPU, this the CPU)
     let diar_out = dir.join(format!("{stem}.turns.json"));
     let diar = diar_exe
         .as_ref()
         .zip(input.diar_models.as_ref())
         .map(|(exe, (seg, emb))| {
             let mut args = vec![
+                "--audio".into(),
+                s(&audio.0),
                 "--segmentation".into(),
                 s(seg),
                 "--embedding".into(),
@@ -776,18 +757,12 @@ pub fn run(input: &JobInput, emit: &mut dyn FnMut(Event)) -> Result<(), String> 
         let (diar_tx, diar_rx) = mpsc::channel::<Value>();
         let mut diar_tx = Some(diar_tx);
         let mut diar_run: Option<std::thread::ScopedJoinHandle<Result<Value, String>>> = None;
-        // starts the speaker worker, on the shared audio once ASR has saved it, else on the recording itself
+        // starts the speaker worker: once ASR is under way, so that an ASR which cannot run does not leave it going
         let mut start_diar = |diar_run: &mut Option<_>| {
             let (Some((exe, args)), Some(tx)) = (&diar, diar_tx.take()) else {
                 return;
             };
-            let audio = shared_audio
-                .as_ref()
-                .map(|a| a.0.clone())
-                .filter(|p| p.is_file())
-                .unwrap_or_else(|| input.path.clone());
-            let mut args = args.clone();
-            args.extend(["--audio".into(), s(&audio)]);
+            let args = args.clone();
             let log = &diar_log;
             *diar_run = Some(scope.spawn(move || {
                 run_worker(exe, &args, log, &mut |v| {
@@ -892,7 +867,7 @@ pub fn run(input: &JobInput, emit: &mut dyn FnMut(Event)) -> Result<(), String> 
         step += 1;
         Ok((asr, turns))
     })?;
-    drop(shared_audio);
+    drop(audio);
 
     // known voices of a saved project name the speakers the user left unnamed
     let mut speaker_names = input.about.speaker_names.clone();
@@ -1086,15 +1061,14 @@ pub fn subtitle_text(
     }
 }
 
-/// The subtitle file ffmpeg reads while exporting, without its ending. A fixed plain name in the folder ffmpeg runs in:
+/// The subtitle file an export reads, without its ending. A fixed plain name in the folder the export runs in:
 /// a full Windows path would need escaping in a filter, and a wrong escape is a broken export.
 const EXPORT_SUBTITLES: &str = "vipr-export";
 
-/// Runs an export with ffmpeg: `srt` is the subtitle file it reads, if any. `dirs` is the folder to work in and the
-/// file to write. Each of `options`' encoder attempts is tried in turn until one runs. Writes to a `.part` file and
-/// renames it at the end, so a failed or cancelled export never leaves a broken file behind. `on_progress` gets 0..1.
+/// Runs an export: `srt` is the subtitle file it reads, if any. `dirs` is the folder to work in and the file to
+/// write. Each of `options`' encoder attempts is tried in turn until one runs. Writes to a `.part` file and renames
+/// it at the end, so a failed or cancelled export never leaves a broken file behind. `on_progress` gets 0..1.
 pub fn run_export(
-    ffmpeg: &Path,
     (options, media, subtitles): (&ExportOptions, &Path, Option<(&str, &str)>),
     dirs: (&Path, &Path),
     (duration, cuts): (f64, &[Cut]),
@@ -1102,30 +1076,29 @@ pub fn run_export(
     on_progress: &mut dyn FnMut(f32),
 ) -> Result<(), String> {
     export_with(
-        ffmpeg,
         (options, subtitles),
         dirs,
         duration - engine::cuts::removed(cuts),
         log,
         on_progress,
-        &|video, name, part| options.ffmpeg_args(media, name, (duration, cuts), video, part),
+        &|video, name, part| options.job(media, name, (duration, cuts), video, part),
     )
 }
 
-/// The ffmpeg command for one attempt: the encoder settings, the subtitle file's name, and the file to write.
-pub type ExportArgs<'a> = dyn Fn(&[String], Option<&str>, &Path) -> Vec<String> + 'a;
+/// The export for one attempt: the encoder settings, the subtitle file's name, and the file to write.
+pub type ExportPlan<'a> =
+    dyn Fn(Option<EncoderSettings>, Option<&str>, &Path) -> media::Export + 'a;
 
-/// Runs an export: writes the subtitle file ffmpeg reads (`(text, ending)`) into `work_dir`, tries each of the
-/// options' encoders in turn with the command from `args`, and moves the finished `<out>.part` into place.
+/// Runs an export: writes the subtitle file it reads (`(text, ending)`) into `work_dir`, tries each of the
+/// options' encoders in turn with the job from `plan`, and moves the finished `<out>.part` into place.
 /// `out_seconds` is the length of what comes out, for the progress.
 pub fn export_with(
-    ffmpeg: &Path,
     (options, subtitles): (&ExportOptions, Option<(&str, &str)>),
     (work_dir, out): (&Path, &Path),
     out_seconds: f64,
     log: &Path,
     on_progress: &mut dyn FnMut(f32),
-    args: &ExportArgs<'_>,
+    plan: &ExportPlan<'_>,
 ) -> Result<(), String> {
     let name = subtitles.map(|(_, ext)| format!("{EXPORT_SUBTITLES}.{ext}"));
     let subs = work_dir.join(name.as_deref().unwrap_or(EXPORT_SUBTITLES));
@@ -1136,8 +1109,8 @@ pub fn export_with(
     let part = out.with_extension(format!("{0}.part", options.extension()));
     let mut result = Err(tr!("no encoder could run").to_string());
     for video in options.video_attempts() {
-        let args = args(&video, name.as_deref(), &part);
-        result = run_ffmpeg(ffmpeg, work_dir, &args, out_seconds, log, on_progress);
+        let job = Job::Export(plan(video, name.as_deref(), &part));
+        result = run_export_job(&job, work_dir, out_seconds, log, on_progress);
         if result.is_ok() || CANCELLED.load(Ordering::SeqCst) {
             break;
         }
@@ -1161,55 +1134,66 @@ pub fn export_with(
     }
 }
 
-/// One frame of `media` at `at` seconds with the ASS subtitles `ass` drawn on, as PNG bytes about 960 pixels wide.
-pub fn preview_frame(ffmpeg: &Path, media: &Path, ass: &str, at: f64) -> Result<Vec<u8>, String> {
+/// One frame of `media` at `at` seconds with the ASS subtitles `ass` drawn on, as PNG bytes 960 pixels wide.
+/// Decodes in this process, so call it off the UI thread.
+pub fn preview_frame(media: &Path, ass: &str, at: f64) -> Result<Vec<u8>, String> {
     let dir = std::env::temp_dir().join(format!("vipr-preview-{0}", std::process::id()));
     std::fs::create_dir_all(&dir).map_err(|e| tr!("cannot make a folder for the preview: {e}"))?;
-    fsio::write_atomic(&dir.join("preview.ass"), ass.as_bytes())
+    let subtitles = dir.join("preview.ass");
+    fsio::write_atomic(&subtitles, ass.as_bytes())
         .map_err(|e| tr!("cannot write the preview subtitles: {e}"))?;
-    let mut cmd = Command::new(ffmpeg);
-    // seeking before the input is fast, and -copyts keeps the original times the subtitles are matched against
-    cmd.current_dir(&dir)
-        .args(["-hide_banner", "-nostdin", "-v", "error", "-ss"])
-        .arg(format!("{at:.3}"))
-        .args(["-copyts", "-i"])
-        .arg(media)
-        .args(["-map", "0:v:0", "-vf", "subtitles=preview.ass,scale=960:-2"])
-        .args(["-frames:v", "1", "-f", "image2", "-c:v", "png", "pipe:1"])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000); // no console window
-    }
-    let out = cmd
-        .output()
-        .map_err(|e| tr!("could not start ffmpeg: {e}"))?;
+    let png = media::preview_frame(media, at, &subtitles, 960);
     let _ = std::fs::remove_dir_all(&dir);
-    if out.status.success() && !out.stdout.is_empty() {
-        return Ok(out.stdout);
-    }
-    let why = String::from_utf8_lossy(&out.stderr);
-    if why.contains("matches no streams") {
-        return Err(tr!("this recording has no picture to preview on.").into());
-    }
-    Err(tr!(
-        "ffmpeg could not make the preview ({0})",
-        engine::lang::clean_separators(why.lines().last().unwrap_or(tr!("no reason given")).trim())
-    ))
+    png.map_err(|e| match e {
+        media::Error::NoVideo(_) => tr!("this recording has no picture to preview on.").into(),
+        e => tr!(
+            "ffmpeg could not make the preview ({0})",
+            engine::lang::clean_separators(&e.to_string())
+        ),
+    })
 }
 
-fn run_ffmpeg(
-    ffmpeg: &Path,
-    work_dir: &Path,
-    args: &[String],
-    duration: f64,
+/// This program again, told to do the job in `file` (see `main`).
+#[cfg(not(test))]
+fn media_job_command(file: &Path) -> std::io::Result<Command> {
+    let mut cmd = Command::new(std::env::current_exe()?);
+    cmd.arg("--media-job").arg(file);
+    Ok(cmd)
+}
+
+/// In the tests this program is the test runner: it is told to run the one test that does the job and exits.
+#[cfg(test)]
+fn media_job_command(file: &Path) -> std::io::Result<Command> {
+    let mut cmd = Command::new(std::env::current_exe()?);
+    cmd.args([
+        "--exact",
+        "work::pipeline::tests::the_media_job_process",
+        "--nocapture",
+    ])
+    .env("VIPR_TEST_MEDIA_JOB", file);
+    Ok(cmd)
+}
+
+/// Does `job` in a process of its own, `vipr --media-job`, so that Cancel can kill it and a crash in it does not
+/// close the window. The job is written to `file` for it, its stderr goes to `log`, and `on_seconds` gets how much
+/// of the output is written. It runs in `work_dir`, when given: relative names in the job are relative to that.
+fn run_media_job(
+    job: &Job,
+    file: &Path,
+    work_dir: Option<&Path>,
     log: &Path,
-    on_progress: &mut dyn FnMut(f32),
-) -> Result<(), String> {
-    let mut cmd = Command::new(ffmpeg);
-    cmd.current_dir(work_dir).args(args).stdout(Stdio::piped());
+    on_seconds: &mut dyn FnMut(f64),
+) -> Result<ExitStatus, String> {
+    let file = std::path::absolute(file).map_err(|e| e.to_string())?;
+    let bytes = serde_json::to_vec(job).map_err(|e| e.to_string())?;
+    std::fs::write(&file, bytes).map_err(|e| tr!("cannot write {0}: {e}", file.display()))?;
+    let _job = TempFile(file.clone());
+    let start_error = |e: std::io::Error| tr!("could not start the media process: {e}");
+    let mut cmd = media_job_command(&file).map_err(start_error)?;
+    if let Some(dir) = work_dir {
+        cmd.current_dir(dir);
+    }
+    cmd.stdout(Stdio::piped());
     match File::create(log) {
         Ok(f) => cmd.stderr(Stdio::from(f)),
         Err(_) => cmd.stderr(Stdio::null()),
@@ -1222,9 +1206,7 @@ fn run_ffmpeg(
     if CANCELLED.load(Ordering::SeqCst) {
         return Err("Cancelled".into());
     }
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| tr!("could not start ffmpeg: {e}"))?;
+    let mut child = cmd.spawn().map_err(start_error)?;
     let Some(tracked) = track(&mut child, &CANCELLED) else {
         return Err("Cancelled".into());
     };
@@ -1233,9 +1215,8 @@ fn run_ffmpeg(
             if let Some(done) = line
                 .strip_prefix("out_time_us=")
                 .and_then(|us| us.trim().parse::<f64>().ok())
-                .filter(|_| duration > 0.0)
             {
-                on_progress((done / 1e6 / duration).clamp(0.0, 1.0) as f32);
+                on_seconds(done / 1e6);
             }
         }
     }
@@ -1244,16 +1225,46 @@ fn run_ffmpeg(
     if CANCELLED.load(Ordering::SeqCst) {
         return Err("Cancelled".into());
     }
+    Ok(status)
+}
+
+/// Writes the recording's first sound track to `wav` as mono 16 kHz, what the speech workers read.
+fn decode_audio(media: &Path, wav: &Path, log: &Path) -> Result<(), String> {
+    let job = Job::Wav {
+        input: media.to_path_buf(),
+        output: wav.to_path_buf(),
+    };
+    let file = wav.with_extension("job.json");
+    let status = run_media_job(&job, &file, None, log, &mut |_| {})?;
     if status.success() {
         return Ok(());
     }
-    let details = std::fs::read_to_string(log).unwrap_or_default();
+    Err(worker_exit::explain_decode(status, log))
+}
+
+fn run_export_job(
+    job: &Job,
+    work_dir: &Path,
+    duration: f64,
+    log: &Path,
+    on_progress: &mut dyn FnMut(f32),
+) -> Result<(), String> {
+    let file = work_dir.join("export.job.json");
+    let status = run_media_job(job, &file, Some(work_dir), log, &mut |done| {
+        if duration > 0.0 {
+            on_progress((done / duration).clamp(0.0, 1.0) as f32);
+        }
+    })?;
+    if status.success() {
+        return Ok(());
+    }
+    let details = worker_exit::read_tail(log);
     if details.contains("matches no streams") || details.contains("does not contain any stream") {
         return Err(
             tr!("this recording has no picture or no sound for this kind of export.").into(),
         );
     }
-    Err(worker_exit::explain_ffmpeg(ffmpeg, status, log))
+    Err(worker_exit::explain_export(status, log))
 }
 
 /// ViPr's own subtitles as a worker or compare takes them. Ids are the position in `build_cues`, plus one.
@@ -1479,6 +1490,154 @@ mod tests {
         assert_eq!(first, second);
         assert!(wrote_transcript);
         assert!(!plain_name_exists, "would overwrite meeting.mp4's results");
+    }
+
+    /// Not a test by itself: the process [`media_job_command`] starts in the tests, standing in for
+    /// `vipr --media-job`.
+    #[test]
+    fn the_media_job_process() {
+        if let Some(job) = std::env::var_os("VIPR_TEST_MEDIA_JOB") {
+            std::process::exit(media::run_job_file(Path::new(&job)));
+        }
+    }
+
+    /// A short clip made through `media`: a tone, with a test picture or without.
+    fn make_clip(path: &Path, picture: bool) {
+        let mut graph = "sine=frequency=440:duration=3[a]".to_string();
+        if picture {
+            graph.push_str(";testsrc2=size=320x180:rate=25:duration=3[v]");
+        }
+        let job = Job::Export(media::Export {
+            inputs: Vec::new(),
+            filters: media::Filters::Complex(graph),
+            video: picture.then(|| EncoderSettings::new("libx264").option("preset", "ultrafast")),
+            audio: EncoderSettings::new("aac"),
+            subtitles: None,
+            format: "mp4".into(),
+            output: path.to_path_buf(),
+        });
+        media::run_job_with(&job, &media::Cancel::new(), &mut |_| {}).unwrap();
+    }
+
+    fn files_in(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    const SUBTITLES: &str = "[Script Info]\nScriptType: v4.00+\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize\n\
+        Style: Default,Arial,40\n[Events]\nFormat: Layer, Start, End, Style, Text\n\
+        Dialogue: 0,0:00:00.00,0:00:03.00,Default,hello\n";
+
+    fn on_the_processor() -> ExportOptions {
+        ExportOptions {
+            encoder: Encoder::Cpu,
+            ..ExportOptions::default()
+        }
+    }
+
+    #[test]
+    fn an_export_runs_in_a_process_of_its_own_and_leaves_only_the_file() {
+        // the subtitle file is named relative to this folder, whatever the folder itself is called
+        let dir = TestDir::new("export ملف [1]'s");
+        let clip = dir.0.join("clip.mp4");
+        make_clip(&clip, true);
+        let out = dir.0.join("out.mp4");
+        let mut progress = Vec::new();
+        run_export(
+            (&on_the_processor(), &clip, Some((SUBTITLES, "ass"))),
+            (&dir.0, &out),
+            (
+                3.0,
+                &[Cut {
+                    start: 1.0,
+                    end: 2.0,
+                }],
+            ),
+            &dir.0.join("export.log"),
+            &mut |p| progress.push(p),
+        )
+        .unwrap();
+        let probe = media::probe(&out).unwrap();
+        assert!(probe.has_video && probe.has_audio());
+        let length = probe.duration_secs.unwrap();
+        assert!((length - 2.0).abs() < 0.2, "3 s less 1 s, got {length}");
+        assert!(progress.last().is_some_and(|p| *p > 0.9), "{progress:?}");
+        // no subtitle file, job file or partial output stays behind
+        assert_eq!(files_in(&dir.0), ["clip.mp4", "export.log", "out.mp4"]);
+    }
+
+    #[test]
+    fn an_export_that_cannot_work_says_why_and_leaves_no_partial_file() {
+        let dir = TestDir::new("export-fails");
+        let clip = dir.0.join("sound.mp4");
+        make_clip(&clip, false);
+        let export = |media: &Path| {
+            run_export(
+                (&on_the_processor(), media, None),
+                (&dir.0, &dir.0.join("out.mp4")),
+                (3.0, &[]),
+                &dir.0.join("export.log"),
+                &mut |_| {},
+            )
+            .unwrap_err()
+        };
+        assert_eq!(
+            export(&clip),
+            "this recording has no picture or no sound for this kind of export."
+        );
+        let gone = export(&dir.0.join("gone.mp4"));
+        assert!(
+            gone.starts_with("ffmpeg could not make the file."),
+            "{gone}"
+        );
+        assert!(gone.contains("could not find a file"), "{gone}");
+        assert_eq!(files_in(&dir.0), ["export.log", "sound.mp4"]);
+    }
+
+    #[test]
+    fn the_sound_is_read_to_a_wav_for_the_workers() {
+        let dir = TestDir::new("wav");
+        let clip = dir.0.join("clip.mp4");
+        make_clip(&clip, true);
+        let wav = dir.0.join("clip.16k.wav");
+        decode_audio(&clip, &wav, &dir.0.join("audio.log")).unwrap();
+        let samples = engine::audio::decode_to_mono_16k(&wav).unwrap();
+        assert!(
+            (samples.len() as f64 / 16_000.0 - 3.0).abs() < 0.2,
+            "{}",
+            samples.len()
+        );
+        assert_eq!(files_in(&dir.0), ["audio.log", "clip.16k.wav", "clip.mp4"]);
+
+        let bad = dir.0.join("bad.mp4");
+        std::fs::write(&bad, "not media").unwrap();
+        let error =
+            decode_audio(&bad, &dir.0.join("bad.16k.wav"), &dir.0.join("audio.log")).unwrap_err();
+        let said = friendly_error("bad.mp4", &error);
+        assert!(
+            said.starts_with("ffmpeg could not read the sound in \"bad.mp4\"."),
+            "{error} -> {said}"
+        );
+        assert!(!dir.0.join("bad.16k.wav").exists());
+    }
+
+    #[test]
+    fn a_preview_is_a_png_of_the_picture_with_its_subtitles() {
+        let dir = TestDir::new("preview");
+        let clip = dir.0.join("clip.mp4");
+        make_clip(&clip, true);
+        let png = preview_frame(&clip, SUBTITLES, 1.0).unwrap();
+        assert!(png.starts_with(b"\x89PNG"));
+        let sound = dir.0.join("sound.mp4");
+        make_clip(&sound, false);
+        assert_eq!(
+            preview_frame(&sound, SUBTITLES, 1.0).unwrap_err(),
+            "this recording has no picture to preview on."
+        );
     }
 
     fn term(source: &str, target: Option<&str>) -> GlossaryTerm {
@@ -1989,33 +2148,6 @@ mod tests {
             build(&cpu, backends::Backend::Cpu),
         ];
         assert!(run_chain(&chain, &[], &[], &d.0.join("w.log"), &mut |_| {}).is_ok());
-    }
-
-    #[test]
-    fn a_retry_does_not_overwrite_the_audio_the_first_run_saved() {
-        let dir = std::env::temp_dir().join(format!("vipr-keep-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let wav = dir.join("a.16k.wav");
-        let args = |p: &Path| -> Vec<String> {
-            [
-                "--audio",
-                "in.mp4",
-                "--save-audio",
-                &p.display().to_string(),
-                "--beam",
-                "1",
-            ]
-            .map(String::from)
-            .to_vec()
-        };
-        // not written yet: the retry may write it
-        let mut a = args(&wav);
-        keep_saved_audio(&mut a);
-        assert!(a.contains(&"--save-audio".to_string()));
-        std::fs::write(&wav, b"x").unwrap();
-        keep_saved_audio(&mut a);
-        assert_eq!(a, ["--audio", "in.mp4", "--beam", "1"]);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

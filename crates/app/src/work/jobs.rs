@@ -666,16 +666,12 @@ fn export(
         return Ok(finished(&cuts));
     }
 
-    let ffmpeg = engine::audio::find_ffmpeg().ok_or(tr!(
-        "exporting video or sound needs ffmpeg. Get it in Settings first."
-    ))?;
     if !run.job.media.is_file() {
         return Err(tr!(
             "the recording is not where it was. Open the player once to find it again."
         )
         .into());
     }
-    // drawn subtitles go on before the cuts, a track is a separate file and moves with them
     // drawn subtitles go on before the cuts; a track is a separate file and moves with them
     let subtitles = options.subtitle_file().map(|ext| {
         let timed = if options.subtitles == SubtitleMode::Track {
@@ -698,7 +694,6 @@ fn export(
         _ => tr!("Making the {0} video", options.container.label()),
     }));
     pipeline::run_export(
-        &ffmpeg,
         (
             options,
             &run.job.media,
@@ -717,7 +712,7 @@ struct SeqPart {
     input: SeqInput,
     cues: Vec<engine::subtitles::Cue>,
     lang: String,
-    probe: crate::player::probe::Probe,
+    probe: media::Probe,
 }
 
 /// Exports a combination: `items` one after another, each with its own cuts and subtitles, as one file.
@@ -731,10 +726,6 @@ fn export_sequence(
     let Some(first) = items.first() else {
         return Err(tr!("the combination has no recordings.").into());
     };
-    let ffmpeg = engine::audio::find_ffmpeg();
-    if options.kind != Kind::Subtitles && ffmpeg.is_none() {
-        return Err(tr!("exporting video or sound needs ffmpeg. Get it in Settings first.").into());
-    }
     emit(RunEvent::Detail(tr!("Reading the recordings").into()));
     let mut parts: Vec<SeqPart> = Vec::with_capacity(items.len());
     for item in items {
@@ -768,10 +759,9 @@ fn export_sequence(
                 paths.stem
             ));
         }
-        let probe = match (&ffmpeg, options.kind) {
-            (Some(ffmpeg), Kind::Video | Kind::Audio) => {
-                crate::player::run_probe(ffmpeg, &item.media)
-            }
+        // an unreadable file has nothing in it, which the checks below tell apart
+        let probe = match options.kind {
+            Kind::Video | Kind::Audio => media::probe(&item.media).unwrap_or_default(),
             _ => Default::default(),
         };
         parts.push(SeqPart {
@@ -847,8 +837,7 @@ fn export_sequence(
         )
     });
     let p0 = &parts[0].probe;
-    let (w, h) = p0.display_size();
-    let frame = Frame::for_export((w, h, p0.fps), options.resolution);
+    let frame = Frame::for_export((p0.width, p0.height, p0.fps), options.resolution);
     let inputs: Vec<SeqInput> = parts.into_iter().map(|p| p.input).collect();
     emit(RunEvent::Detail(match options.kind {
         Kind::Audio => tr!("Joining the sound of {0} recordings", inputs.len()),
@@ -860,7 +849,6 @@ fn export_sequence(
     }));
     let work_dir = &first.paths.dir;
     pipeline::export_with(
-        ffmpeg.as_deref().expect("checked above"),
         (
             options,
             subtitles.as_ref().map(|(text, ext)| (text.as_str(), *ext)),
@@ -869,16 +857,14 @@ fn export_sequence(
         offset,
         &work_dir.join("export.log"),
         &mut |done| emit(RunEvent::Progress(done)),
-        &|video, subs, part| options.sequence_ffmpeg_args(&inputs, frame, subs, video, part),
+        &|video, subs, part| options.sequence_job(&inputs, frame, subs, video, part),
     )?;
     Ok(finished(started))
 }
 
 /// A frame of the recording with its subtitles drawn as `options` say, for the export dialog: PNG bytes, and the moment
-/// it shows. Touches the disk and runs ffmpeg, so call it off the UI thread.
+/// it shows. Touches the disk and decodes the recording, so call it off the UI thread.
 pub fn export_preview(job: &JobRef, options: &ExportOptions) -> Result<(Vec<u8>, f64), String> {
-    let ffmpeg = engine::audio::find_ffmpeg()
-        .ok_or(tr!("a preview needs ffmpeg. Get it in Settings first."))?;
     if !job.media.is_file() {
         return Err(tr!("the recording is not where it was.").into());
     }
@@ -903,7 +889,7 @@ pub fn export_preview(job: &JobRef, options: &ExportOptions) -> Result<(Vec<u8>,
         .ok_or(tr!("there are no subtitles to preview."))?;
     let at = cue.start + ((cue.end - cue.start) / 2.0).min(1.0);
     let ass = pipeline::subtitle_text(&cues, &lang, SubtitleFormat::Ass, &options.style);
-    let png = pipeline::preview_frame(&ffmpeg, &job.media, &ass, at)?;
+    let png = pipeline::preview_frame(&job.media, &ass, at)?;
     Ok((png, at))
 }
 
@@ -1442,52 +1428,33 @@ mod tests {
         paths
     }
 
-    /// Makes a test clip with ffmpeg: `size` at `fps`, with a tone or without sound.
-    fn clip(ffmpeg: &Path, out: &Path, seconds: u32, size: &str, fps: u32, sound: bool) {
-        let mut cmd = std::process::Command::new(ffmpeg);
-        cmd.args([
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-y",
-            "-f",
-            "lavfi",
-            "-i",
-        ])
-        .arg(format!(
-            "testsrc2=size={size}:rate={fps}:duration={seconds}"
-        ));
+    /// Makes a test clip: `size` at `fps`, with a tone or without sound.
+    fn clip(out: &Path, seconds: u32, size: &str, fps: u32, sound: bool) {
+        let mut graph = format!("testsrc2=size={size}:rate={fps}:duration={seconds}[v]");
         if sound {
-            cmd.args(["-f", "lavfi", "-i"])
-                .arg(format!("sine=frequency=440:duration={seconds}"));
+            graph.push_str(&format!(";sine=frequency=440:duration={seconds}[a]"));
         }
-        cmd.args([
-            "-c:v",
-            "libx264",
-            "-preset",
-            "ultrafast",
-            "-pix_fmt",
-            "yuv420p",
-        ]);
-        if sound {
-            cmd.args(["-c:a", "aac"]);
-        }
-        assert!(cmd.arg(out).status().unwrap().success());
+        let job = media::Job::Export(media::Export {
+            inputs: Vec::new(),
+            filters: media::Filters::Complex(graph),
+            video: Some(media::EncoderSettings::new("libx264").option("preset", "ultrafast")),
+            audio: media::EncoderSettings::new("aac"),
+            subtitles: None,
+            format: "mp4".into(),
+            output: out.to_path_buf(),
+        });
+        media::run_job_with(&job, &media::Cancel::new(), &mut |_| {}).unwrap();
     }
 
-    /// Runs the real export of a combination through ffmpeg: two recordings of different size and rate,
-    /// one with a cut and one without sound. Skipped where there is no ffmpeg.
+    /// Runs the real export of a combination: two recordings of different size and rate, one with a cut and one
+    /// without sound.
     #[test]
     fn a_combination_exports_as_one_video_with_subtitles_at_the_joined_times() {
-        let Some(ffmpeg) = engine::audio::find_ffmpeg() else {
-            eprintln!("no ffmpeg here, skipped");
-            return;
-        };
         let dir = TestDir::new("sequence");
         let a_media = dir.0.join("a.mp4");
         let b_media = dir.0.join("b.mp4");
-        clip(&ffmpeg, &a_media, 4, "640x360", 30, true);
-        clip(&ffmpeg, &b_media, 3, "320x240", 25, false);
+        clip(&a_media, 4, "640x360", 30, true);
+        clip(&b_media, 3, "320x240", 25, false);
         let a = result_folder(&dir.0, "a", 4.0, 0.5, "first");
         let b = result_folder(&dir.0, "b", 3.0, 1.0, "second");
         // a loses 1 s in the middle
@@ -1527,7 +1494,7 @@ mod tests {
             ),
             "{done:?}"
         );
-        let probe = crate::player::run_probe(&ffmpeg, &video);
+        let probe = media::probe(&video).unwrap();
         assert_eq!(
             (probe.width, probe.height),
             (640, 360),

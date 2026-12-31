@@ -14,6 +14,8 @@ i18n-macros = { version = "0.1.0", path = "../i18n-macros" }
 iced = { version = "0.14.0", features = ["image", "svg", "advanced", "canvas"] }
 # the OpenRouter key goes in the system's own credential store (its default "v1" set is the system one)
 keyring = "4.2.0"
+# FFmpeg, linked in: probing, playback, preview, and the export run by `vipr --media-job`
+media = { version = "0.1.0", path = "../media" }
 png = "0.18.1"
 rfd = "0.18.0"
 rtrb = "0.4"

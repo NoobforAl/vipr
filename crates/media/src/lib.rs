@@ -105,6 +105,14 @@ fn init() {
     });
 }
 
+/// For the app's own process, which has nowhere to print: not even FFmpeg's errors, which a damaged file repeats for
+/// every packet. Callers still get what went wrong as a value. A job's process turns its log up again.
+pub fn quiet_log() {
+    init();
+    // SAFETY: sets one number
+    unsafe { ffi::av_log_set_level(ffi::AV_LOG_FATAL) };
+}
+
 /// Is this encoder part of the build? A hardware one can be and still not open on this computer.
 pub fn has_encoder(name: &str) -> bool {
     mux::find_encoder(name).is_ok()

@@ -356,7 +356,7 @@ fn last_line(log: &str) -> Option<String> {
     })
 }
 
-/// What to do about an ffmpeg that ended, when it ended the way ffmpeg ordinarily does (exit code 1 and a message).
+/// What to do about an export that ended, when it ended the way FFmpeg ordinarily does (exit code 1 and a message).
 fn ffmpeg_advice(ended: &Ended) -> String {
     match ended.cause() {
         Cause::Crash | Cause::Unsupported => tr!(
@@ -370,7 +370,6 @@ fn ffmpeg_advice(ended: &Ended) -> String {
         )
         .to_string(),
         Cause::Closed => advice(Cause::Closed).to_string(),
-        Cause::MissingFile if !ended.missing.is_empty() => missing_advice(ended.missing),
         Cause::MissingFile => advice(Cause::MissingFile).to_string(),
         Cause::Unknown => match ffmpeg_reason(ended.log_text) {
             Some(Reason::DiskFull) => tr!(
@@ -403,25 +402,51 @@ fn ffmpeg_advice(ended: &Ended) -> String {
     }
 }
 
-/// The message for an ffmpeg that ended with `status` without making the file.
-pub(crate) fn explain_ffmpeg(ffmpeg: &Path, status: ExitStatus, log: &Path) -> String {
-    let (code, signal) = (status.code(), signal_of(&status));
-    let missing = if classify(code, signal) == Cause::MissingFile {
-        dlls::missing(ffmpeg)
-    } else {
-        Vec::new()
-    };
+/// The message for an export process that ended with `status` without making the file.
+pub(crate) fn explain_export(status: ExitStatus, log: &Path) -> String {
+    let log_text = read_tail(log);
     let ended = Ended {
-        code,
-        signal,
-        log_text: &read_tail(log),
-        missing: &missing,
+        code: status.code(),
+        signal: signal_of(&status),
+        log_text: &log_text,
+        missing: &[],
         log,
     };
     ended.text(
         tr!("ffmpeg could not make the file."),
         &ffmpeg_advice(&ended),
     )
+}
+
+/// Why the process that reads a recording's sound ended with `status` without doing so: the line it gave as the
+/// reason when it ended in the ordinary way, else what became of it.
+pub(crate) fn explain_decode(status: ExitStatus, log: &Path) -> String {
+    let log_text = read_tail(log);
+    let ended = Ended {
+        code: status.code(),
+        signal: signal_of(&status),
+        log_text: &log_text,
+        missing: &[],
+        log,
+    };
+    let cause = ended.cause();
+    let said = log_text
+        .lines()
+        .rev()
+        .map(str::trim)
+        .find(|l| !l.is_empty());
+    match said.filter(|_| cause == Cause::Unknown) {
+        Some(reason) => reason.to_string(),
+        None => ended.text(
+            tr!("Reading the audio from the file stopped unexpectedly."),
+            match cause {
+                Cause::Crash => {
+                    tr!("The recording looks damaged, or it is in a format ffmpeg cannot read.")
+                }
+                other => advice(other),
+            },
+        ),
+    }
 }
 
 #[cfg(test)]
@@ -563,6 +588,29 @@ mod tests {
         assert!(msg(1, "").contains("did not say why"));
         assert!(msg(-1073741819, "").contains("choose Processor"));
         assert!(msg(-1073741819, "").contains("0xC0000005"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_failed_audio_read_gives_its_own_reason_and_a_crash_is_explained() {
+        use std::os::windows::process::ExitStatusExt;
+        let dir = std::env::temp_dir().join(format!("vipr-decode-exit-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("audio.log");
+        std::fs::write(
+            &log,
+            "[mov] noise\nmoov atom not found: ffmpeg could not read this file\n",
+        )
+        .unwrap();
+        assert_eq!(
+            explain_decode(ExitStatus::from_raw(1), &log),
+            "moov atom not found: ffmpeg could not read this file"
+        );
+        let crash = explain_decode(ExitStatus::from_raw(0xC000_0005), &log);
+        assert!(crash.starts_with("Reading the audio from the file stopped unexpectedly."));
+        assert!(crash.contains("looks damaged"));
+        assert!(crash.contains("0xC0000005"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -22,9 +22,6 @@ pub struct Settings {
     /// Run the LLM cleanup step when its model and worker are available.
     #[serde(default = "yes")]
     pub cleanup: bool,
-    /// An ffmpeg the user picked by hand (for formats the built-in decoders cannot read). `None` = search automatically.
-    #[serde(default)]
-    pub ffmpeg_path: Option<PathBuf>,
     /// Number of speakers: 0 = detect automatically (default), otherwise force this many.
     #[serde(default)]
     pub num_speakers: usize,
@@ -92,7 +89,6 @@ impl Default for Settings {
         Settings {
             models: BTreeMap::new(),
             output_dir: None,
-            ffmpeg_path: None,
             theme: default_theme(),
             cleanup: true,
             num_speakers: 0,
@@ -207,6 +203,15 @@ mod tests {
         let s: Settings = serde_json::from_str(old).unwrap();
         assert_eq!(s.active_profile, None);
         assert_eq!(s.theme, "dark");
+    }
+
+    /// Settings saved while ffmpeg was a separate program still hold the path of the one picked.
+    #[test]
+    fn a_file_with_a_picked_ffmpeg_still_loads() {
+        let old = r#"{"theme":"light","ffmpeg_path":"C:\\tools\\ffmpeg.exe","num_speakers":3}"#;
+        let s: Settings = serde_json::from_str(old).unwrap();
+        assert_eq!((s.theme.as_str(), s.num_speakers), ("light", 3));
+        assert!(!serde_json::to_string(&s).unwrap().contains("ffmpeg"));
     }
 
     #[test]

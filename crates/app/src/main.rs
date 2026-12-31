@@ -110,11 +110,11 @@ fn categories() -> [(&'static str, &'static str); 7] {
     ]
 }
 
-/// File types offered by the file picker. The first group is read by ViPr itself; the second needs ffmpeg.
+/// File types offered by the file picker. ViPr's own decoders read the first group, FFmpeg the second.
 const MEDIA_EXTENSIONS: &[&str] = &[
     // built-in decoders
     "mp4", "m4v", "mov", "mkv", "webm", "mka", "ogg", "oga", "opus", "mp3", "mp2", "wav", "flac",
-    "m4a", "aac", "aif", "aiff", "caf", "3gp", // through ffmpeg
+    "m4a", "aac", "aif", "aiff", "caf", "3gp", // through FFmpeg
     "avi", "wmv", "wma", "asf", "flv", "ts", "mts", "m2ts", "mpg", "mpeg", "vob", "amr", "ac3",
     "eac3", "dts", "wv", "ape", "spx", "rm", "mxf",
 ];
@@ -168,6 +168,14 @@ const NOTO_SANS_SEMIBOLD: &[u8] =
 
 fn main() -> iced::Result {
     log_panics();
+    // `vipr --media-job <file>`: one export or audio read for the running app, with nothing of the window set up
+    let mut args = std::env::args_os().skip(1);
+    if args.next().is_some_and(|a| a == "--media-job") {
+        let job = |file| media::run_job_file(std::path::Path::new(&file));
+        std::process::exit(args.next().map_or(2, job));
+    }
+    // in the window's process FFmpeg's log has nowhere to go
+    media::quiet_log();
     iced::application(App::new, App::step, App::view)
         .font(NOTO_SANS_REGULAR)
         .font(NOTO_SANS_SEMIBOLD)
@@ -375,21 +383,6 @@ const MAX_NOTICES: usize = 8;
 const TOAST_WIDTH: f32 = 380.0;
 const TOAST_MARGIN: f32 = 16.0;
 
-/// Progress of the one-click ffmpeg download.
-#[derive(Debug, Clone)]
-enum FfmpegEvent {
-    Downloading { done: u64, total: u64 },
-    Unpacking,
-    Finished(Result<PathBuf, String>),
-}
-
-#[derive(Debug, Clone, Copy, Default)]
-struct FfmpegProgress {
-    done: u64,
-    total: u64,
-    unpacking: bool,
-}
-
 /// An entry of the translate language picker.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct LanguageChoice(&'static engine::lang::Language);
@@ -509,12 +502,6 @@ enum Message {
     /// Interface language code; `None` follows the system.
     SetLanguage(Option<&'static str>),
     ChooseOutput,
-    ChooseFfmpeg,
-    GetFfmpeg,
-    FfmpegUpdate(FfmpegEvent),
-    RemoveFfmpeg,
-    FfmpegChosen(Option<PathBuf>),
-    ResetFfmpeg,
     OutputChosen(Option<PathBuf>),
     ResetOutput,
     ToggleCleanup(bool),
@@ -566,8 +553,6 @@ struct App {
     win: Option<window::Id>,
     maximized: bool,
     fullscreen: bool,
-    /// ffmpeg (optional, for more file formats), looked up at start and whenever Settings opens
-    ffmpeg: Option<PathBuf>,
     /// One read-only, selectable text view per transcript message that is on screen.
     rows: Vec<text_editor::Content>,
     copied: Option<(CopyTarget, Instant)>,
@@ -590,11 +575,6 @@ struct App {
     translate_box_source: Option<(Option<&'static str>, PromptStyle)>,
     /// True from pressing Start until the user goes anywhere else: the player may open by itself.
     auto_open: bool,
-    /// ffmpeg download in progress, or the last error
-    ffmpeg_dl: Option<FfmpegProgress>,
-    ffmpeg_err: Option<String>,
-    /// Files that were skipped only because they need ffmpeg; they are added once ffmpeg is ready.
-    waiting_for_ffmpeg: Vec<PathBuf>,
     player: player::State,
     marks: marks_ui::State,
     /// A page change is fading in: since when, and the old page's background.
@@ -661,7 +641,6 @@ impl App {
             win: None,
             maximized: false,
             fullscreen: false,
-            ffmpeg: engine::audio::find_ffmpeg(),
             rows: Vec::new(),
             copied: None,
             notice: None,
@@ -674,9 +653,6 @@ impl App {
             translate_box: combo_box::State::default(),
             translate_box_source: None,
             auto_open: false,
-            ffmpeg_dl: None,
-            ffmpeg_err: None,
-            waiting_for_ffmpeg: Vec::new(),
             player: player::State::default(),
             marks: marks_ui::State::default(),
             page_fade: None,
@@ -690,8 +666,6 @@ impl App {
         };
         app.recompute_tokens();
         app.ws_init();
-        engine::audio::set_ffmpeg_override(app.settings.ffmpeg_path.clone());
-        app.ffmpeg = engine::audio::find_ffmpeg();
         // dev helper: MT_PRELOAD="a.mp4;b.mp4" queues files at start-up
         let preload: Vec<PathBuf> = std::env::var("MT_PRELOAD")
             .ok()
@@ -916,7 +890,6 @@ impl App {
             || self.copied.is_some()
             || self.notice.is_some()
             || self.notices.iter().any(|n| n.expires.is_some())
-            || self.ffmpeg_dl.is_some()
             || jobs::busy(&self.queue)
     }
 
@@ -1187,7 +1160,7 @@ impl App {
                     .on_press(Message::Go(Page::Review(id))),
             );
         }
-        let mut video = column![
+        let video = column![
             container(top).width(Length::Fill).style(theme::strip(t)),
             player::view(
                 &self.player,
@@ -1199,9 +1172,6 @@ impl App {
         ]
         .width(Length::Fill)
         .height(Length::Fill);
-        if player::needs_ffmpeg(&self.player) {
-            video = video.push(container(self.ffmpeg_offer()).padding(12));
-        }
         let at = player::is_playing(&self.player).then(|| player::position(&self.player));
         let panel = marks_ui::view(
             &self.marks,
@@ -1390,13 +1360,10 @@ impl App {
                 {
                     self.copied = None;
                 }
-                // the notice stays while it offers the ffmpeg download
-                if self.waiting_for_ffmpeg.is_empty()
-                    && self.ffmpeg_dl.is_none()
-                    && self
-                        .notice
-                        .as_ref()
-                        .is_some_and(|(_, at)| at.elapsed() > NOTICE_TIME)
+                if self
+                    .notice
+                    .as_ref()
+                    .is_some_and(|(_, at)| at.elapsed() > NOTICE_TIME)
                 {
                     self.notice = None;
                 }
@@ -1479,7 +1446,6 @@ impl App {
             Message::OpenSettings => {
                 self.settings_open = true;
                 self.auto_open = false;
-                self.ffmpeg = engine::audio::find_ffmpeg();
                 Task::none()
             }
             Message::CloseSettings => {
@@ -1550,12 +1516,6 @@ impl App {
                             self.jobs.push(job);
                             added.push(id);
                         }
-                        engine::audio::Probe::NeedsFfmpeg => {
-                            skipped.push(tr!("{name}: this format needs ffmpeg"));
-                            if !self.waiting_for_ffmpeg.contains(&f) {
-                                self.waiting_for_ffmpeg.push(f);
-                            }
-                        }
                         engine::audio::Probe::Invalid(why) => {
                             skipped.push(format!("{name}: {}", clean_separators(&why)))
                         }
@@ -1578,65 +1538,6 @@ impl App {
                 self.notice = None;
                 self.notices.clear();
                 self.review_ready = None;
-                if self.ffmpeg_dl.is_none() {
-                    self.waiting_for_ffmpeg.clear();
-                    self.ffmpeg_err = None;
-                }
-                Task::none()
-            }
-            Message::GetFfmpeg => {
-                if self.ffmpeg_dl.is_some() {
-                    return Task::none();
-                }
-                self.ffmpeg_err = None;
-                self.ffmpeg_dl = Some(FfmpegProgress::default());
-                Task::run(ffmpeg_stream(), Message::FfmpegUpdate)
-            }
-            Message::FfmpegUpdate(ev) => match ev {
-                FfmpegEvent::Downloading { done, total } => {
-                    self.ffmpeg_dl = Some(FfmpegProgress {
-                        done,
-                        total,
-                        unpacking: false,
-                    });
-                    Task::none()
-                }
-                FfmpegEvent::Unpacking => {
-                    let (done, total) = self.ffmpeg_dl.map_or((0, 0), |p| (p.done, p.total));
-                    self.ffmpeg_dl = Some(FfmpegProgress {
-                        done,
-                        total,
-                        unpacking: true,
-                    });
-                    Task::none()
-                }
-                FfmpegEvent::Finished(Ok(_)) => {
-                    self.ffmpeg_dl = None;
-                    self.ffmpeg = engine::audio::find_ffmpeg();
-                    // add the files that were waiting for it
-                    let files = std::mem::take(&mut self.waiting_for_ffmpeg);
-                    self.notice = None;
-                    let waiting = if files.is_empty() {
-                        Task::none()
-                    } else {
-                        Task::done(Message::FilesPicked(files))
-                    };
-                    if player::needs_ffmpeg(&self.player) {
-                        let retry = self.update(Message::Player(player::Msg::Retry));
-                        Task::batch([waiting, retry])
-                    } else {
-                        waiting
-                    }
-                }
-                FfmpegEvent::Finished(Err(e)) => {
-                    self.ffmpeg_dl = None;
-                    self.ffmpeg_err = Some(e);
-                    Task::none()
-                }
-            },
-            Message::RemoveFfmpeg => {
-                let _ = engine::tools::remove_installed_ffmpeg();
-                self.ffmpeg = engine::audio::find_ffmpeg();
                 Task::none()
             }
             Message::Remove(id) => {
@@ -2023,23 +1924,6 @@ impl App {
                 Task::none()
             }
             Message::ChooseOutput => Task::perform(pick_folder(), Message::OutputChosen),
-            Message::ChooseFfmpeg => Task::perform(pick_ffmpeg(), Message::FfmpegChosen),
-            Message::FfmpegChosen(path) => {
-                if let Some(p) = path {
-                    self.settings.ffmpeg_path = Some(p.clone());
-                    engine::audio::set_ffmpeg_override(Some(p));
-                    self.ffmpeg = engine::audio::find_ffmpeg();
-                    self.save_settings();
-                }
-                Task::none()
-            }
-            Message::ResetFfmpeg => {
-                self.settings.ffmpeg_path = None;
-                engine::audio::set_ffmpeg_override(None);
-                self.ffmpeg = engine::audio::find_ffmpeg();
-                self.save_settings();
-                Task::none()
-            }
             Message::OutputChosen(dir) => {
                 if let Some(d) = dir {
                     self.settings.output_dir = Some(d);
@@ -2902,11 +2786,6 @@ impl App {
             )));
             for l in lines {
                 list = list.push(text(l.clone()).size(12).color(t.muted));
-            }
-            if !self.waiting_for_ffmpeg.is_empty() {
-                list = list
-                    .push(space::vertical().height(Length::Fixed(6.0)))
-                    .push(self.ffmpeg_offer());
             }
         }
         Some(
@@ -3997,7 +3876,6 @@ impl App {
                 tr!("Profiles"),
                 profiles_ui::view(&self.profiles, &self.settings, t).map(Message::Profiles)
             ),
-            self.formats_section(),
             self.models_section(),
             section(
                 t,
@@ -4040,146 +3918,6 @@ impl App {
         .max_height(700)
         .style(theme::dialog(t))
         .into()
-    }
-
-    /// Download offer / progress / error for ffmpeg (used in the notice and in Settings).
-    fn ffmpeg_offer(&self) -> Element<'_, Message> {
-        let t = self.tokens;
-        if let Some(p) = &self.ffmpeg_dl {
-            let (label, frac) = if p.unpacking {
-                (tr!("Unpacking ffmpeg...").to_string(), 1.0)
-            } else if p.total > 0 && p.done > 0 {
-                (
-                    tr!(
-                        "Downloading ffmpeg  {0} / {1}",
-                        human(p.done),
-                        human(p.total)
-                    ),
-                    p.done as f32 / p.total as f32,
-                )
-            } else {
-                (tr!("Connecting to the download server...").to_string(), 0.0)
-            };
-            return column![
-                row![
-                    self.spinner(14.0, t.accent),
-                    text(label).size(12).color(t.muted)
-                ]
-                .spacing(8)
-                .align_y(Alignment::Center),
-                progress_bar(0.0..=1.0, frac)
-                    .length(Length::Fill)
-                    .girth(6)
-                    .style(theme::bar(t)),
-            ]
-            .spacing(6)
-            .into();
-        }
-        let mut col = column![].spacing(6);
-        if let Some(e) = &self.ffmpeg_err {
-            col = col.push(
-                text(tr!("The download did not work: {0}", clean_separators(e)))
-                    .size(12)
-                    .color(t.bad),
-            );
-        }
-        match engine::tools::ffmpeg_download() {
-            Some(tool) => {
-                col = col.push(
-                    row![
-                        button(
-                            row![
-                                icons::icon(icons::DOWNLOAD, 14.0, t.on_accent),
-                                text(tr!("Download ffmpeg ({0} MB)", tool.size_bytes / 1_000_000)).size(13)
-                            ]
-                            .spacing(6)
-                            .align_y(Alignment::Center)
-                        )
-                        .padding([7, 12])
-                        .style(theme::primary(t))
-                        .on_press(Message::GetFfmpeg),
-                        text(tr!("One time, into ViPr's own folder. Nothing is installed on your computer. Waiting files are added afterwards."))
-                            .size(12)
-                            .color(t.muted)
-                            .width(Length::Fill),
-                    ]
-                    .spacing(12)
-                    .align_y(Alignment::Center),
-                );
-            }
-            None => {
-                col = col.push(
-                    text(tr!("Install ffmpeg with your package manager (for example `brew install ffmpeg` or `apt install ffmpeg`), or choose it in Settings > More formats. Then add the files again."))
-                        .size(12)
-                        .color(t.muted),
-                );
-            }
-        }
-        col.into()
-    }
-
-    /// Which file formats work: always the built-in ones, more when ffmpeg is available.
-    fn formats_section(&self) -> Element<'_, Message> {
-        let t = self.tokens;
-        let ours = self
-            .ffmpeg
-            .as_ref()
-            .is_some_and(|p| engine::tools::installed_ffmpeg().as_ref() == Some(p));
-        let status: Element<'_, Message> = match &self.ffmpeg {
-            Some(p) => row![
-                icons::icon(icons::CHECK, 16.0, t.ok),
-                column![
-                    text(if ours { tr!("ffmpeg ready (downloaded by ViPr) - extra formats are on") } else { tr!("ffmpeg found - extra formats are on") })
-                        .size(13)
-                        .color(t.ok),
-                    text(clean_separators(&p.display().to_string()))
-                        .size(12)
-                        .color(t.muted),
-                ]
-                .spacing(2)
-                .width(Length::Fill),
-                button(text(tr!("Remove")).size(13))
-                    .padding([7, 12])
-                    .style(theme::outline_btn(t))
-                    .on_press_maybe(ours.then_some(Message::RemoveFfmpeg)),
-            ]
-            .spacing(8)
-            .align_y(Alignment::Center)
-            .into(),
-            None => column![
-                row![
-                    icons::icon(icons::ALERT, 16.0, t.warn),
-                    column![
-                        text(tr!("ffmpeg not found - only the built-in formats work")).size(13).color(t.warn),
-                        text(tr!("ffmpeg adds AVI, WMV / WMA, FLV, MPEG-TS, MPG / VOB, 3GP, AMR, AC3 and more.")).size(12).color(t.muted),
-                    ]
-                    .spacing(2),
-                ]
-                .spacing(8)
-                .align_y(Alignment::Start),
-                self.ffmpeg_offer(),
-            ]
-            .spacing(10)
-            .into(),
-        };
-        section(
-            t,
-            tr!("More formats"),
-            column![
-                text(tr!("Built in: MP4, M4V, MOV, MKV, WebM, 3GP, MP3, WAV, FLAC, OGG, Opus, M4A, AAC, AIFF, CAF")).size(12).color(t.muted),
-                status,
-                row![
-                    button(text(tr!("Choose ffmpeg...")).size(13)).padding([7, 12]).style(theme::outline_btn(t)).on_press(Message::ChooseFfmpeg),
-                    button(text(tr!("Search automatically")).size(13))
-                        .padding([7, 12])
-                        .style(theme::outline_btn(t))
-                        .on_press_maybe(self.settings.ffmpeg_path.is_some().then_some(Message::ResetFfmpeg)),
-                ]
-                .spacing(8),
-            ]
-            .spacing(10)
-            .into(),
-        )
     }
 
     fn models_section(&self) -> Element<'_, Message> {
@@ -4675,7 +4413,13 @@ async fn check_files(files: Vec<PathBuf>) -> Vec<(PathBuf, engine::audio::Probe)
                 } else if !has_media_extension(&f) {
                     engine::audio::Probe::Invalid(tr!("is not a video or audio file").into())
                 } else {
-                    engine::audio::probe_media(&f)
+                    match engine::audio::probe_media(&f) {
+                        // formats the built-in decoders lack are asked of FFmpeg
+                        engine::audio::Probe::Invalid(_) if media::can_read_audio(&f) => {
+                            engine::audio::Probe::Ok
+                        }
+                        verdict => verdict,
+                    }
                 };
                 (f, verdict)
             })
@@ -4741,35 +4485,6 @@ fn detect_in_child_process() -> Option<Detection> {
     serde_json::from_slice(&out.stdout).ok()
 }
 
-/// Download + unpack ffmpeg on its own thread and report progress.
-fn ffmpeg_stream() -> impl Stream<Item = FfmpegEvent> {
-    iced::stream::channel(32, async move |mut out: mpsc::Sender<FfmpegEvent>| {
-        let (tx, mut rx) = mpsc::unbounded::<FfmpegEvent>();
-        std::thread::spawn(move || {
-            let mut last = 0u64;
-            let result = engine::tools::install_ffmpeg(&mut |step| match step {
-                engine::tools::InstallStep::Downloading { done, total } => {
-                    if done.saturating_sub(last) >= (512 << 10) || done == total {
-                        last = done;
-                        let _ = tx.unbounded_send(FfmpegEvent::Downloading { done, total });
-                    }
-                }
-                engine::tools::InstallStep::Unpacking => {
-                    let _ = tx.unbounded_send(FfmpegEvent::Unpacking);
-                }
-            });
-            let _ = tx.unbounded_send(FfmpegEvent::Finished(result.map_err(|e| e.to_string())));
-        });
-        while let Some(ev) = rx.next().await {
-            let finished = matches!(ev, FfmpegEvent::Finished(_));
-            let _ = out.send(ev).await;
-            if finished {
-                break;
-            }
-        }
-    })
-}
-
 /// A rough figure on purpose: the estimate moves around, and a clock counting in seconds would jitter with it.
 fn time_left(seconds: u64) -> String {
     match seconds {
@@ -4818,14 +4533,6 @@ async fn pick_files() -> Vec<PathBuf> {
         .await
         .map(|files| files.into_iter().map(|f| f.path().to_path_buf()).collect())
         .unwrap_or_default()
-}
-
-async fn pick_ffmpeg() -> Option<PathBuf> {
-    let mut dialog = rfd::AsyncFileDialog::new().set_title(tr!("Choose ffmpeg"));
-    if cfg!(windows) {
-        dialog = dialog.add_filter("ffmpeg", &["exe"]);
-    }
-    dialog.pick_file().await.map(|f| f.path().to_path_buf())
 }
 
 /// A result folder, or the `<stem>.json` inside one.

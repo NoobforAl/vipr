@@ -1,5 +1,4 @@
-//! Models and helper programs: the registry, the resumable downloader and the optional tools.
+//! Models: the registry and the resumable downloader.
 
 pub mod download;
 pub mod registry;
-pub mod tools;

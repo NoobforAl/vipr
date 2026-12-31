@@ -14,7 +14,7 @@ mod text;
 // (and `crate::<module>` inside this crate), so the groups can change without touching callers.
 pub use ai::{chapters, compare, openrouter, prompts, translate};
 pub use media::{audio, cuts, diar};
-pub use models::{download, registry, tools};
+pub use models::{download, registry};
 pub use store::{fsio, history, marks, profiles, project, settings, voices, workspace};
 pub use subs::{style, subalign, subparse, subtitles};
 pub use text::{diff, lang, sanitize, transcript};

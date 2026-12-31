@@ -53,9 +53,6 @@ struct Args {
     cpu: bool,
     #[arg(long, default_value_t = 4)]
     threads: i32,
-    /// Also save the decoded mono 16 kHz audio here (float WAV), so the next worker need not decode the video again
-    #[arg(long)]
-    save_audio: Option<PathBuf>,
 }
 
 #[derive(Serialize)]
@@ -171,13 +168,6 @@ fn run(args: &Args) -> Result<()> {
 
     let samples = engine::audio::decode_to_mono_16k(&args.audio).context("decoding audio")?;
     let audio_seconds = samples.len() as f64 / 16_000.0;
-    // saved before the "audio" event, so whoever waits for that event can start reading it; a convenience for the
-    // next step, so failing to save it is not a reason to stop
-    if let Some(p) = &args.save_audio
-        && let Err(e) = engine::audio::write_wav_f32_16k(p, &samples)
-    {
-        event(json!({"event": "note", "message": format!("could not save the audio ({e})")}));
-    }
     event(json!({"event": "audio", "seconds": audio_seconds}));
 
     let t = Instant::now();

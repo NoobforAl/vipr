@@ -14,18 +14,31 @@
 # zipped as it is.
 # Models are NOT included (they are downloaded on first start); models.json, prompts/ and
 # glossary.txt are.
+#
+# FFmpeg is linked into the programs, so there is no ffmpeg to ship. LICENSE, THIRD-PARTY.txt and licenses/ go in
+# instead, made from the libraries installed in vcpkg (VCPKG_ROOT, see setup-ffmpeg.ps1).
 param(
     [ValidateSet('cuda', 'vulkan', 'cpu', 'all')][string]$Backend = 'cuda',
     [string]$Out = 'dist',
     [switch]$SkipBuild,
-    [switch]$Zip,
-    # Optional: an ffmpeg.exe to ship next to vipr.exe so AVI, WMV, FLV, MPEG-TS, AMR, AC3 ... also work.
-    # Use an LGPL build (no GPL parts) if you distribute it, and ship its licence text with it.
-    [string]$FfmpegPath = ''
+    [switch]$Zip
 )
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 Set-Location $root
+
+# the libraries linked into the programs, for the notice; checked before the long build
+$triplet = 'x64-windows-static-md'
+$vcpkg = @($env:VCPKG_ROOT, $env:VCPKG_INSTALLATION_ROOT) |
+    Where-Object { $_ -and (Test-Path (Join-Path $_ "installed\$triplet")) } |
+    Select-Object -First 1
+if (-not $vcpkg) { throw 'the FFmpeg libraries were not found: set VCPKG_ROOT (see scripts\setup-ffmpeg.ps1)' }
+$libraries = Get-ChildItem (Join-Path $vcpkg "installed\vcpkg\info\*_$triplet.list") | ForEach-Object {
+    $name, $version = ($_.BaseName -replace "_$triplet$", '') -split '_', 2
+    [pscustomobject]@{ Name = $name; Version = $version }
+}
+$ffmpeg = $libraries | Where-Object Name -EQ 'ffmpeg'
+if (-not $ffmpeg) { throw "FFmpeg is not installed in $vcpkg (see scripts\setup-ffmpeg.ps1)" }
 
 # the worker builds this folder carries, best first, the CPU one always last
 $builds = switch ($Backend) {
@@ -68,13 +81,51 @@ foreach ($b in $builds) {
         "  + workers\$b"
     } else { $missing += "workers\$b (run scripts\build-workers.ps1 -Backend $b)" }
 }
-if ($FfmpegPath) {
-    if (-not (Test-Path $FfmpegPath)) { throw "ffmpeg not found: $FfmpegPath" }
-    Copy-Item $FfmpegPath (Join-Path $dest (Split-Path $FfmpegPath -Leaf)); '  + ffmpeg (extra formats)'
-}
 Copy-Item (Join-Path $root 'models.json') $dest
 Copy-Item (Join-Path $root 'prompts') (Join-Path $dest 'prompts') -Recurse
 if (Test-Path (Join-Path $root 'glossary.txt')) { Copy-Item (Join-Path $root 'glossary.txt') $dest }
+
+# the licences, and where the source of everything linked in is to be found
+Copy-Item (Join-Path $root 'LICENSE') $dest
+New-Item -ItemType Directory -Force (Join-Path $dest 'licenses') | Out-Null
+foreach ($library in $libraries) {
+    $text = Join-Path $vcpkg "installed\$triplet\share\$($library.Name)\copyright"
+    if (Test-Path $text) { Copy-Item $text (Join-Path $dest "licenses\$($library.Name).txt") }
+    else { Write-Warning "no licence text for $($library.Name)" }
+}
+$commit = git -C $vcpkg rev-parse HEAD
+if ($LASTEXITCODE -ne 0) { throw "cannot tell which vcpkg commit is in $vcpkg" }
+# as a web address anyone can open, and without any user name or token the remote may hold
+$source = git -C $root remote get-url origin 2>$null
+$source = $source -replace '^git@([^:]+):', 'https://$1/' -replace '^ssh://', 'https://' -replace '(?<=://)[^/@]+@' -replace '\.git$'
+if (-not $source) { $source = 'available from whoever gave you this program' }
+$others = $libraries | Where-Object Name -NotIn 'ffmpeg', 'x264', 'x265' |
+    ForEach-Object { "  $($_.Name) $($_.Version)" }
+$versions = @{}
+foreach ($library in $libraries) { $versions[$library.Name] = $library.Version }
+@(
+    'ViPr is free software under the GNU General Public License, version 3 or later (the file LICENSE).'
+    ''
+    'vipr.exe and engine-cli.exe have these libraries linked into them:'
+    ''
+    "  FFmpeg $($ffmpeg.Version), built with its GPL parts, so under the GNU GPL (version 2 or later)"
+    "  x264 $($versions['x264']) (GNU GPL, version 2 or later)"
+    "  x265 $($versions['x265']) (GNU GPL, version 2 or later)"
+    $others
+    ''
+    'The licence and copyright notice of each library is in the licenses folder.'
+    ''
+    'Source code'
+    ''
+    'The libraries were built from the ports of vcpkg, https://github.com/microsoft/vcpkg, at commit'
+    "$commit."
+    'The folder ports\<name> there names the exact source archive each library was built from, with its'
+    'checksum, and holds the patches applied to it. scripts\setup-ffmpeg.ps1 in the source of ViPr builds'
+    'them the same way.'
+    ''
+    "The source of ViPr itself: $source"
+) | Set-Content (Join-Path $dest 'THIRD-PARTY.txt') -Encoding utf8
+'  + LICENSE, THIRD-PARTY.txt, licenses\'
 
 if ($missing.Count -gt 0) { Write-Warning ("not found (build them first): " + ($missing -join ', ')) }
 "Assembled $dest"

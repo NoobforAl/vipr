@@ -1,16 +1,14 @@
 //! The player page: video with a subtitle overlay, or subtitles alone for audio files.
 //!
-//! `main.rs` depends only on the items in this file. `session` runs ffmpeg, the audio stream and the
-//! clock, `surface` draws frames on Iced's device, `probe` reads what the file holds and `subs` loads
-//! the subtitle tracks.
+//! `main.rs` depends only on the items in this file. `session` runs the decoding threads, the audio stream and
+//! the clock, `surface` draws frames on Iced's device, `probe` chooses the size and rate to decode at and
+//! `subs` loads the subtitle tracks.
 
-pub(crate) mod probe;
+mod probe;
 mod session;
 mod subs;
 mod surface;
 
-use std::path::PathBuf;
-use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::Ordering::Acquire;
 use std::time::{Duration, Instant};
@@ -34,7 +32,7 @@ use crate::out::{JobKind, JobRef, Out, Position, content_align};
 use crate::theme::{self, Tokens};
 
 use crate::i18n::{column, container, row, tr};
-use probe::Probe;
+use media::Probe;
 use session::{Config, Session, Shared};
 pub use subs::{AiDiff, SubCue, TranslatedLines, translated_lines, translation_languages};
 use subs::{Track, TrackSet, load_tracks};
@@ -43,7 +41,7 @@ const NUDGE_SECS: f64 = 5.0;
 const VOLUME_STEP: f32 = 0.1;
 /// With no `prepare` by now there's no GPU backend, or the window is minimized.
 const NO_SURFACE_AFTER: Duration = Duration::from_secs(4);
-/// Sound can run a little past the container's duration before the pipe closes.
+/// Sound can run a little past the container's duration before the track ends.
 const END_GRACE_SECS: f64 = 0.25;
 /// Cues shown before and after the current one in the audio-only view.
 const TRANSCRIPT_CONTEXT: usize = 3;
@@ -69,7 +67,6 @@ enum Phase {
     Idle,
     /// Reading the file, then starting the session. The video area stays black.
     Opening,
-    NoFfmpeg,
     /// Can't play this, for the reason given.
     Failed(String),
     Playing,
@@ -176,7 +173,6 @@ impl Default for State {
 /// What the background step found.
 #[derive(Debug)]
 pub struct Loaded {
-    ffmpeg: Option<PathBuf>,
     media_found: bool,
     probe: Probe,
     set: TrackSet,
@@ -218,7 +214,7 @@ pub enum Msg {
     ExportVideo,
     /// Ask the AI where the topic changes.
     FindChapters,
-    /// Try opening the same job again, after ffmpeg arrives or the media comes back.
+    /// Try opening the same job again, after the media comes back.
     Retry,
 }
 
@@ -235,30 +231,15 @@ where
     Task::perform(async move { rx.await.ok() }, done)
 }
 
-/// What ffmpeg says about `input`: size, rate, rotation, sound. Empty when it can't run.
-pub(crate) fn run_probe(ffmpeg: &std::path::Path, input: &std::path::Path) -> Probe {
-    let mut cmd = Command::new(ffmpeg);
-    cmd.args(["-hide_banner", "-nostdin", "-i"]).arg(input);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000); // no console window
-    }
-    match cmd.output() {
-        Ok(out) => probe::parse_probe(&String::from_utf8_lossy(&out.stderr)),
-        Err(_) => Probe::default(),
-    }
-}
-
 fn load(job: &JobRef) -> Loaded {
-    let ffmpeg = engine::audio::find_ffmpeg();
     let media_found = job.media.is_file();
-    let probe = match &ffmpeg {
-        Some(path) if media_found => run_probe(path, &job.media),
-        _ => Probe::default(),
+    // what can't be read has neither picture nor sound in it, which `phase_after_load` reports
+    let probe = if media_found {
+        media::probe(&job.media).unwrap_or_default()
+    } else {
+        Probe::default()
     };
     Loaded {
-        ffmpeg,
         media_found,
         probe,
         set: load_tracks(&job.paths),
@@ -294,19 +275,16 @@ fn media_name(job: &JobRef) -> String {
 }
 
 /// What to do with a loaded file, or why it can't play.
-fn phase_after_load(loaded: &Loaded, media: &str) -> Result<PathBuf, Phase> {
+fn phase_after_load(loaded: &Loaded, media: &str) -> Result<(), Phase> {
     if !loaded.media_found {
         return Err(Phase::Failed(tr!("The media file is missing: {media}")));
     }
-    let Some(ffmpeg) = &loaded.ffmpeg else {
-        return Err(Phase::NoFfmpeg);
-    };
     if !loaded.probe.has_video && !loaded.probe.has_audio() {
         return Err(Phase::Failed(tr!(
             "ffmpeg found no video or sound in {media}"
         )));
     }
-    Ok(ffmpeg.clone())
+    Ok(())
 }
 
 /// More tracks than the one being played. Titles come from the file, so they're untrusted.
@@ -701,13 +679,10 @@ fn on_loaded(state: &mut State, loaded: Option<Arc<Loaded>>) -> Task<Msg> {
     set_tracks(state, loaded.set.tracks.clone());
     state.chapters = loaded.set.chapters.clone();
     state.chapters_stale = loaded.set.chapters_stale;
-    let ffmpeg = match phase_after_load(&loaded, &media_name(&job)) {
-        Ok(ffmpeg) => ffmpeg,
-        Err(phase) => {
-            state.phase = phase;
-            return Task::none();
-        }
-    };
+    if let Err(phase) = phase_after_load(&loaded, &media_name(&job)) {
+        state.phase = phase;
+        return Task::none();
+    }
     let probe = &loaded.probe;
     state.has_video = probe.has_video;
     state.duration = probe.duration_secs.unwrap_or(0.0);
@@ -715,7 +690,6 @@ fn on_loaded(state: &mut State, loaded: Option<Arc<Loaded>>) -> Task<Msg> {
 
     let (width, height, fps) = probe::output_format(probe);
     let config = Config {
-        ffmpeg,
         input: job.media,
         has_video: probe.has_video,
         width,
@@ -1467,11 +1441,6 @@ pub fn view<'a>(
 ) -> Element<'a, Msg> {
     match &state.phase {
         Phase::Idle | Phase::Opening => black(space().into()),
-        Phase::NoFfmpeg => message_area(
-            tokens,
-            tr!("Playback needs ffmpeg, which isn't installed yet."),
-            Some(tr!("Check again")),
-        ),
         Phase::Failed(reason) => message_area(tokens, reason, Some(tr!("Try again"))),
         Phase::Playing => {
             let main = if state.has_video {
@@ -1485,11 +1454,6 @@ pub fn view<'a>(
                 .into()
         }
     }
-}
-
-/// True while the page should show `main.rs`'s `ffmpeg_offer`, which can install it.
-pub fn needs_ffmpeg(state: &State) -> bool {
-    state.phase == Phase::NoFfmpeg
 }
 
 // ------------------------------------------------------------------------- subscription and keys
@@ -1587,6 +1551,10 @@ pub fn position(state: &State) -> Position {
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
+    use media::AudioTrack;
+
     use super::*;
 
     #[test]
@@ -2031,9 +1999,8 @@ mod tests {
         assert!(!wants_tick(&State::default()));
     }
 
-    fn loaded(ffmpeg: bool, found: bool, probe: Probe) -> Loaded {
+    fn loaded(found: bool, probe: Probe) -> Loaded {
         Loaded {
-            ffmpeg: ffmpeg.then(|| PathBuf::from("ffmpeg")),
             media_found: found,
             probe,
             set: TrackSet::default(),
@@ -2047,17 +2014,13 @@ mod tests {
             has_video: true,
             ..Probe::default()
         };
-        assert!(phase_after_load(&loaded(true, true, video.clone()), "x").is_ok());
-        assert_eq!(
-            phase_after_load(&loaded(false, true, video.clone()), "x"),
-            Err(Phase::NoFfmpeg)
-        );
+        assert!(phase_after_load(&loaded(true, video.clone()), "x").is_ok());
         assert!(matches!(
-            phase_after_load(&loaded(true, false, video), "x"),
+            phase_after_load(&loaded(false, video), "x"),
             Err(Phase::Failed(m)) if m.contains("missing")
         ));
         assert!(matches!(
-            phase_after_load(&loaded(true, true, Probe::default()), "x"),
+            phase_after_load(&loaded(true, Probe::default()), "x"),
             Err(Phase::Failed(m)) if m.contains("no video or sound")
         ));
     }
@@ -2065,17 +2028,17 @@ mod tests {
     #[test]
     fn many_audio_tracks_are_mentioned_and_their_titles_cleaned() {
         let one = Probe {
-            audio_tracks: vec![probe::AudioTrack::default()],
+            audio_tracks: vec![AudioTrack::default()],
             ..Probe::default()
         };
         assert_eq!(track_notice(&one), None);
         let three = Probe {
             audio_tracks: vec![
-                probe::AudioTrack {
+                AudioTrack {
                     title: Some("Mix\u{2029}Main".to_string()),
                 },
-                probe::AudioTrack::default(),
-                probe::AudioTrack::default(),
+                AudioTrack::default(),
+                AudioTrack::default(),
             ],
             ..Probe::default()
         };
@@ -2093,7 +2056,6 @@ mod tests {
         for phase in [
             Phase::Idle,
             Phase::Opening,
-            Phase::NoFfmpeg,
             Phase::Failed("reason".to_string()),
         ] {
             let s = State {

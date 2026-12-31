@@ -38,8 +38,6 @@ enum Cmd {
     Models(ModelsCmd),
     #[command(subcommand)]
     Audio(AudioCmd),
-    /// Download and unpack ffmpeg into ViPr's own folder (VIPR_TOOLS_DIR overrides the folder)
-    InstallFfmpeg,
     /// Work out topic chapters from a plain text result ([HH:MM:SS] Speaker: text), to test them without the app
     Chapters {
         /// The .txt result
@@ -161,34 +159,6 @@ fn main() -> Result<()> {
                 println!("backend: {} - {}", d.recommended.as_str(), d.reason);
             }
         }
-        Cmd::InstallFfmpeg => {
-            let tool = engine::tools::ffmpeg_download()
-                .context("no ffmpeg download is defined for this system")?;
-            println!(
-                "{} {} ({}), into {}",
-                tool.name,
-                tool.version,
-                tool.licence,
-                engine::tools::tools_dir().display()
-            );
-            let mut last = 0u64;
-            let exe = engine::tools::install_ffmpeg(&mut |step| match step {
-                engine::tools::InstallStep::Downloading { done, total } => {
-                    if done.saturating_sub(last) >= (4 << 20) || done == total {
-                        last = done;
-                        print!(
-                            "\rdownloading {} / {} ({}%)   ",
-                            mb(done),
-                            mb(total),
-                            (done * 100).checked_div(total).unwrap_or(0)
-                        );
-                        let _ = std::io::stdout().flush();
-                    }
-                }
-                engine::tools::InstallStep::Unpacking => println!("\nunpacking..."),
-            })?;
-            println!("ready: {}", exe.display());
-        }
         Cmd::Chapters {
             txt,
             model,
@@ -273,7 +243,7 @@ fn main() -> Result<()> {
         }
         Cmd::Audio(AudioCmd::Decode { input, out }) => {
             let t = std::time::Instant::now();
-            let samples = engine::audio::decode_to_mono_16k(&input)?;
+            let samples = media::decode_to_mono_16k(&input, &media::Cancel::new())?;
             let secs = samples.len() as f64 / 16_000.0;
             println!(
                 "{}: {:.2} s of audio, decoded in {:.1} s ({:.0}x real time)",
@@ -288,7 +258,7 @@ fn main() -> Result<()> {
             }
         }
         Cmd::Audio(AudioCmd::Compare { input, reference }) => {
-            let ours = engine::audio::decode_to_mono_16k(&input)?;
+            let ours = media::decode_to_mono_16k(&input, &media::Cancel::new())?;
             let (theirs, rate) = engine::audio::decode_mono(&reference)?;
             let theirs = engine::audio::resample_mono(theirs, rate, 16_000)?;
             // compare a 20 s window from the middle, searching +-100 ms for the best alignment

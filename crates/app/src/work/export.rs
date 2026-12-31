@@ -1,9 +1,10 @@
-//! What an export makes, and the ffmpeg command for it. Kept apart from the dialog so it can be tested on its own.
+//! What an export makes, and the `media` job that makes it. Kept apart from the dialog so it can be tested on its own.
 
 use std::path::{Path, PathBuf};
 
 use engine::cuts::{self, Cut};
 use engine::style::SubtitleStyle;
+use media::{AudioTracks, EncoderSettings, Export, Filters, SubtitleTrack};
 
 /// What comes out of an export.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -155,7 +156,9 @@ impl Container {
     /// The video codecs this kind of file can hold, as players expect them.
     pub fn codecs(self) -> &'static [Codec] {
         match self {
-            Container::Mp4 | Container::Mov => &[Codec::H264, Codec::H265, Codec::Av1],
+            Container::Mp4 => &[Codec::H264, Codec::H265, Codec::Av1],
+            // FFmpeg writes AV1 into MP4 but not into MOV
+            Container::Mov => &[Codec::H264, Codec::H265],
             Container::Mkv => &[Codec::H264, Codec::H265, Codec::Av1, Codec::Vp9],
             Container::Webm => &[Codec::Vp9, Codec::Av1],
         }
@@ -261,7 +264,7 @@ impl ExportOptions {
         }
     }
 
-    /// The subtitle file ffmpeg reads for this export, by its ending: styled ASS where the style is used, plain SRT
+    /// The subtitle file this export reads, by its ending: styled ASS where the style is used, plain SRT
     /// for a track in a container that only takes plain text. `None` when no subtitles go in.
     pub fn subtitle_file(&self) -> Option<&'static str> {
         match (self.kind, self.subtitles) {
@@ -278,179 +281,157 @@ impl ExportOptions {
             || (self.kind == Kind::Subtitles && self.subtitle_format == SubtitleFormat::Ass)
     }
 
-    /// The video encoder settings to try, in order: an attempt that fails moves on to the next.
-    pub fn video_attempts(&self) -> Vec<Vec<String>> {
+    /// The video encoder settings to try, in order: an attempt that fails moves on to the next. Just `None` for
+    /// what has no picture.
+    pub fn video_attempts(&self) -> Vec<Option<EncoderSettings>> {
         if self.kind != Kind::Video {
-            return vec![Vec::new()];
+            return vec![None];
         }
-        let q = self.codec.quality(self.quality).to_string();
+        let q = self.codec.quality(self.quality);
         let tag =
             matches!(self.container, Container::Mp4 | Container::Mov) && self.codec == Codec::H265;
-        let finish = |mut args: Vec<&str>| -> Vec<String> {
-            if tag {
-                // what Apple players need to show H.265
-                args.extend(["-tag:v", "hvc1"]);
-            }
-            args.into_iter().map(String::from).collect()
+        let finish = |settings: EncoderSettings| {
+            // what Apple players need to show H.265
+            Some(if tag {
+                settings.option("tag", "hvc1")
+            } else {
+                settings
+            })
         };
-        let gpu = self
-            .codec
-            .gpu_encoder()
-            .map(|name| finish(vec!["-c:v", name, "-preset", "p5", "-cq", &q]));
+        let gpu = self.codec.gpu_encoder().and_then(|name| {
+            finish(
+                EncoderSettings::new(name)
+                    .option("preset", "p5")
+                    .option("cq", q),
+            )
+        });
+        let software = |name: &str, preset: &str| {
+            EncoderSettings::new(name)
+                .option("preset", preset)
+                .option("crf", q)
+        };
         let cpu = finish(match self.codec {
-            Codec::H264 => vec!["-c:v", "libx264", "-preset", "veryfast", "-crf", &q],
-            Codec::H265 => vec!["-c:v", "libx265", "-preset", "fast", "-crf", &q],
-            Codec::Av1 => vec!["-c:v", "libsvtav1", "-preset", "8", "-crf", &q],
-            Codec::Vp9 => vec![
-                "-c:v",
-                "libvpx-vp9",
-                "-crf",
-                &q,
-                "-b:v",
-                "0",
-                "-row-mt",
-                "1",
-                "-deadline",
-                "good",
-                "-cpu-used",
-                "4",
-            ],
+            Codec::H264 => software("libx264", "veryfast"),
+            Codec::H265 => software("libx265", "fast"),
+            Codec::Av1 => software("libsvtav1", "8"),
+            Codec::Vp9 => EncoderSettings::new("libvpx-vp9")
+                .option("crf", q)
+                .option("b", 0)
+                .option("row-mt", 1)
+                .option("deadline", "good")
+                .option("cpu-used", 4),
         });
         match self.encoder {
-            Encoder::Auto => gpu.into_iter().chain([cpu]).collect(),
-            Encoder::Gpu => gpu.into_iter().collect(),
+            Encoder::Auto => gpu.into_iter().map(Some).chain([cpu]).collect(),
+            Encoder::Gpu => gpu.into_iter().map(Some).collect(),
             Encoder::Cpu => vec![cpu],
         }
     }
 
-    /// The whole ffmpeg command after the program name, for one attempt. `subtitles` is the subtitle file's name in the
-    /// folder ffmpeg runs in. `cuts` are [`cuts::normalize`]d and already empty when the cuts aren't applied.
-    pub fn ffmpeg_args(
+    /// The job for one attempt at exporting one recording. `subtitles` is the subtitle file's name in the folder the
+    /// job runs in. `cuts` are [`cuts::normalize`]d and already empty when the cuts aren't applied. `video` is one of
+    /// [`ExportOptions::video_attempts`].
+    pub fn job(
         &self,
         media: &Path,
         subtitles: Option<&str>,
         (duration, cuts): (f64, &[Cut]),
-        video: &[String],
+        video: Option<EncoderSettings>,
         out: &Path,
-    ) -> Vec<String> {
-        let mut a: Vec<String> = ["-hide_banner", "-nostdin", "-y", "-i"]
-            .map(String::from)
-            .to_vec();
-        a.push(media.to_string_lossy().into_owned());
-        let parts = cuts::kept(cuts, duration);
-        match self.kind {
-            Kind::Video => {
-                let track = subtitles.filter(|_| self.subtitles == SubtitleMode::Track);
-                if let Some(file) = track {
-                    a.extend(["-i".to_string(), file.to_string()]);
-                }
-                let mut chain = Vec::new();
-                if let Some(file) = subtitles.filter(|_| self.subtitles == SubtitleMode::Burn) {
-                    // the ASS file carries the whole style
-                    chain.push(format!("subtitles={file}"));
-                }
-                if let Some(h) = self.resolution.height() {
-                    chain.push(format!("scale=-2:'min(ih,{h})'"));
-                }
-                if cuts.is_empty() {
-                    a.extend(["-map", "0:v:0", "-map", "0:a?"].map(String::from));
-                    if !chain.is_empty() {
-                        a.extend(["-vf".to_string(), chain.join(",")]);
-                    }
-                } else {
-                    let draw = if chain.is_empty() {
-                        "null".to_string()
-                    } else {
-                        chain.join(",")
-                    };
-                    a.extend([
-                        "-filter_complex".to_string(),
-                        cuts::filter_complex(Some(&draw), &parts, true),
-                        "-map".to_string(),
-                        "[v]".to_string(),
-                        "-map".to_string(),
-                        "[a]".to_string(),
-                    ]);
-                }
-                if track.is_some() {
-                    a.extend(
-                        ["-map", "1:0", "-c:s", self.container.subtitle_codec()].map(String::from),
-                    );
-                }
-                self.video_output(&mut a, video);
-            }
-            Kind::Audio | Kind::Subtitles => {
-                if cuts.is_empty() {
-                    a.extend(["-map", "0:a:0"].map(String::from));
-                } else {
-                    a.extend([
-                        "-filter_complex".to_string(),
-                        cuts::filter_complex(None, &parts, true),
-                        "-map".to_string(),
-                        "[a]".to_string(),
-                    ]);
-                }
-                self.audio_output(&mut a);
-            }
+    ) -> Export {
+        let with_video = self.kind == Kind::Video;
+        // drawn on the recording's own times, so before any cuts
+        let mut chain = Vec::new();
+        if let Some(file) = subtitles.filter(|_| with_video && self.subtitles == SubtitleMode::Burn)
+        {
+            // the ASS file carries the whole style
+            chain.push(format!("subtitles={file}"));
         }
-        a.extend(["-progress", "pipe:1", "-nostats"].map(String::from));
-        a.push(out.to_string_lossy().into_owned());
-        a
-    }
-
-    /// Encoder, pixel format, sound codec and container of a video export.
-    fn video_output(&self, a: &mut Vec<String>, video: &[String]) {
-        a.extend(video.iter().cloned());
-        a.extend(["-pix_fmt", "yuv420p"].map(String::from));
-        a.extend(
-            match self.container {
-                Container::Webm => ["-c:a", "libopus", "-b:a", "128k"],
-                _ => ["-c:a", "aac", "-b:a", "192k"],
-            }
-            .map(String::from),
-        );
-        if matches!(self.container, Container::Mp4 | Container::Mov) {
-            a.extend(["-movflags", "+faststart"].map(String::from));
+        if let Some(h) = self.resolution.height().filter(|_| with_video) {
+            chain.push(format!("scale=-2:'min(ih,{h})'"));
         }
-        a.extend(["-f", self.container.ffmpeg_format()].map(String::from));
-    }
-
-    /// Codec and container of a sound-only export.
-    fn audio_output(&self, a: &mut Vec<String>) {
-        a.push("-vn".to_string());
-        let (codec, format): (&[&str], &str) = match self.audio_format {
-            AudioFormat::Mp3 => (&["-c:a", "libmp3lame", "-q:a", "2"], "mp3"),
-            AudioFormat::M4a => (&["-c:a", "aac", "-b:a", "192k"], "ipod"),
-            AudioFormat::Wav => (&["-c:a", "pcm_s16le"], "wav"),
-            AudioFormat::Flac => (&["-c:a", "flac"], "flac"),
+        let chain = (!chain.is_empty()).then(|| chain.join(","));
+        let filters = if cuts.is_empty() {
+            Filters::Direct {
+                video: chain,
+                audio: if with_video {
+                    AudioTracks::All
+                } else {
+                    AudioTracks::First
+                },
+            }
+        } else {
+            Filters::Cuts {
+                video: chain,
+                parts: cuts::kept(cuts, duration),
+            }
         };
-        a.extend(codec.iter().map(|s| s.to_string()));
-        a.extend(["-f", format].map(String::from));
+        self.output(vec![media.to_path_buf()], filters, subtitles, video, out)
     }
 
-    /// The ffmpeg command for a combination: the recordings one after another, each with its own cuts, as one
-    /// file. Every picture is scaled into `frame` (bars where its shape differs) at one frame rate, and every sound
-    /// made 48 kHz stereo, since joining needs them all alike; a recording without sound gets silence. Subtitles
-    /// (`subtitles`, timed on the joined result) are drawn after joining.
-    pub fn sequence_ffmpeg_args(
+    /// What every job shares: the sound encoder, the subtitle track and the container.
+    fn output(
+        &self,
+        inputs: Vec<PathBuf>,
+        filters: Filters,
+        subtitles: Option<&str>,
+        video: Option<EncoderSettings>,
+        out: &Path,
+    ) -> Export {
+        let with_video = self.kind == Kind::Video;
+        let audio = if with_video {
+            match self.container {
+                Container::Webm => EncoderSettings::new("libopus").option("b", "128k"),
+                _ => EncoderSettings::new("aac").option("b", "192k"),
+            }
+        } else {
+            match self.audio_format {
+                AudioFormat::Mp3 => EncoderSettings::new("libmp3lame").option("q", 2),
+                AudioFormat::M4a => EncoderSettings::new("aac").option("b", "192k"),
+                AudioFormat::Wav => EncoderSettings::new("pcm_s16le"),
+                AudioFormat::Flac => EncoderSettings::new("flac"),
+            }
+        };
+        let format = if with_video {
+            self.container.ffmpeg_format()
+        } else {
+            match self.audio_format {
+                AudioFormat::Mp3 => "mp3",
+                AudioFormat::M4a => "ipod",
+                AudioFormat::Wav => "wav",
+                AudioFormat::Flac => "flac",
+            }
+        };
+        let track = subtitles
+            .filter(|_| with_video && self.subtitles == SubtitleMode::Track)
+            .map(|file| SubtitleTrack {
+                file: file.into(),
+                codec: self.container.subtitle_codec().into(),
+            });
+        Export {
+            inputs,
+            filters,
+            video,
+            audio,
+            subtitles: track,
+            format: format.into(),
+            output: out.to_path_buf(),
+        }
+    }
+
+    /// The job for a combination: the recordings one after another, each with its own cuts, as one file. Every
+    /// picture is scaled into `frame` (bars where its shape differs) at one frame rate, and every sound made 48 kHz
+    /// stereo, since joining needs them all alike; a recording without sound gets silence. Subtitles (`subtitles`,
+    /// timed on the joined result) are drawn after joining.
+    pub fn sequence_job(
         &self,
         inputs: &[SeqInput],
         frame: Frame,
         subtitles: Option<&str>,
-        video: &[String],
+        video: Option<EncoderSettings>,
         out: &Path,
-    ) -> Vec<String> {
+    ) -> Export {
         let with_video = self.kind == Kind::Video;
-        let mut a: Vec<String> = ["-hide_banner", "-nostdin", "-y"]
-            .map(String::from)
-            .to_vec();
-        for input in inputs {
-            a.extend(["-i".to_string(), input.media.to_string_lossy().into_owned()]);
-        }
-        let track = subtitles.filter(|_| with_video && self.subtitles == SubtitleMode::Track);
-        if let Some(file) = track {
-            a.extend(["-i".to_string(), file.to_string()]);
-        }
         let range = |start: f64, end: Option<f64>| match end {
             Some(end) => format!("start={start:.3}:end={end:.3}"),
             None => format!("start={start:.3}"),
@@ -516,25 +497,13 @@ impl ExportOptions {
         } else {
             graph.push_str("[a]");
         }
-        a.extend(["-filter_complex".to_string(), graph]);
-        if with_video {
-            a.extend(["-map", "[v]", "-map", "[a]"].map(String::from));
-            if track.is_some() {
-                a.extend([
-                    "-map".to_string(),
-                    format!("{}:0", inputs.len()),
-                    "-c:s".to_string(),
-                    self.container.subtitle_codec().to_string(),
-                ]);
-            }
-            self.video_output(&mut a, video);
-        } else {
-            a.extend(["-map", "[a]"].map(String::from));
-            self.audio_output(&mut a);
-        }
-        a.extend(["-progress", "pipe:1", "-nostats"].map(String::from));
-        a.push(out.to_string_lossy().into_owned());
-        a
+        self.output(
+            inputs.iter().map(|i| i.media.clone()).collect(),
+            Filters::Complex(graph),
+            subtitles,
+            video,
+            out,
+        )
     }
 }
 
@@ -582,8 +551,18 @@ impl Frame {
 mod tests {
     use super::*;
 
-    fn joined(args: &[String]) -> String {
-        args.join(" ")
+    /// The value of an encoder option.
+    fn option<'a>(settings: &'a Option<EncoderSettings>, key: &str) -> Option<&'a str> {
+        settings
+            .as_ref()?
+            .options
+            .iter()
+            .find(|(k, _)| k == key)
+            .map(|(_, v)| v.as_str())
+    }
+
+    fn name(settings: &Option<EncoderSettings>) -> &str {
+        settings.as_ref().map_or("", |s| &s.name)
     }
 
     fn seq_inputs() -> Vec<SeqInput> {
@@ -612,17 +591,27 @@ mod tests {
         fps: 30.0,
     };
 
+    /// The filter graph of a combination.
+    fn graph_of(job: &Export) -> &str {
+        match &job.filters {
+            Filters::Complex(graph) => graph,
+            other => panic!("not a graph: {other:?}"),
+        }
+    }
+
     #[test]
     fn a_combination_joins_every_kept_part_of_every_recording() {
         let o = ExportOptions::default();
-        let args =
-            o.sequence_ffmpeg_args(&seq_inputs(), FRAME, Some("s.ass"), &[], Path::new("o.mp4"));
-        let all = joined(&args);
-        assert!(
-            all.starts_with("-hide_banner -nostdin -y -i a.mp4 -i b.mov -filter_complex "),
-            "{all}"
+        let video = o.video_attempts().remove(0);
+        let job = o.sequence_job(
+            &seq_inputs(),
+            FRAME,
+            Some("s.ass"),
+            video.clone(),
+            Path::new("o.mp4"),
         );
-        let graph = &args[args.iter().position(|a| a == "-filter_complex").unwrap() + 1];
+        assert_eq!(job.inputs, [Path::new("a.mp4"), Path::new("b.mov")]);
+        let graph = graph_of(&job);
         // both fitted into one frame and rate, the cut recording split in two parts
         assert!(graph.contains("[0:v:0]scale=1280:720:force_original_aspect_ratio=decrease,pad=1280:720:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=30,format=yuv420p,split=2[vs0_0][vs0_1];"), "{graph}");
         assert!(
@@ -638,8 +627,13 @@ mod tests {
         );
         assert!(!graph.contains("[1:a:0]"), "{graph}");
         assert!(graph.contains("[v0_0][a0_0][v0_1][a0_1][v1_0][a1_0]concat=n=3:v=1:a=1[cv][a];[cv]subtitles=s.ass[v]"), "{graph}");
-        assert!(all.contains("-map [v] -map [a]"), "{all}");
-        assert!(all.ends_with("-progress pipe:1 -nostats o.mp4"), "{all}");
+        assert_eq!(job.video, video);
+        assert_eq!(job.audio, EncoderSettings::new("aac").option("b", "192k"));
+        assert_eq!(job.subtitles, None, "drawn, so no track");
+        assert_eq!(
+            (job.format.as_str(), job.output.as_path()),
+            ("mp4", Path::new("o.mp4"))
+        );
     }
 
     #[test]
@@ -648,28 +642,37 @@ mod tests {
             kind: Kind::Audio,
             ..ExportOptions::default()
         };
-        let args = sound.sequence_ffmpeg_args(&seq_inputs(), FRAME, None, &[], Path::new("o.mp3"));
-        let all = joined(&args);
-        assert!(!all.contains(":v:0"), "no picture at all: {all}");
-        assert!(
-            all.contains("concat=n=3:v=0:a=1[a] -map [a] -vn -c:a libmp3lame"),
-            "{all}"
-        );
+        let job = sound.sequence_job(&seq_inputs(), FRAME, None, None, Path::new("o.mp3"));
+        let graph = graph_of(&job);
+        assert!(!graph.contains(":v:0"), "no picture at all: {graph}");
+        assert!(graph.ends_with("concat=n=3:v=0:a=1[a]"), "{graph}");
+        assert_eq!(job.video, None);
+        assert_eq!(job.audio, EncoderSettings::new("libmp3lame").option("q", 2));
+        assert_eq!(job.format, "mp3");
 
         let track = ExportOptions {
             subtitles: SubtitleMode::Track,
             ..ExportOptions::default()
         };
-        let all = joined(&track.sequence_ffmpeg_args(
+        let job = track.sequence_job(
             &seq_inputs(),
             FRAME,
             Some("s.srt"),
-            &[],
+            None,
             Path::new("o.mp4"),
-        ));
-        assert!(all.contains("-i b.mov -i s.srt"), "{all}");
-        assert!(all.contains("[cv]null[v]"), "a track is not drawn: {all}");
-        assert!(all.contains("-map 2:0 -c:s mov_text"), "{all}");
+        );
+        let graph = graph_of(&job);
+        assert!(
+            graph.contains("[cv]null[v]"),
+            "a track is not drawn: {graph}"
+        );
+        assert_eq!(
+            job.subtitles,
+            Some(SubtitleTrack {
+                file: "s.srt".into(),
+                codec: "mov_text".into()
+            })
+        );
     }
 
     #[test]
@@ -715,6 +718,19 @@ mod tests {
     }
 
     #[test]
+    fn av1_is_not_offered_for_mov() {
+        assert!(!Container::Mov.codecs().contains(&Codec::Av1));
+        assert!(Container::Mp4.codecs().contains(&Codec::Av1));
+        let mut o = ExportOptions {
+            container: Container::Mov,
+            codec: Codec::Av1,
+            ..ExportOptions::default()
+        };
+        o.fix();
+        assert_eq!((o.container, o.codec), (Container::Mov, Codec::H264));
+    }
+
+    #[test]
     fn a_codec_the_container_cant_hold_is_swapped_and_the_gpu_only_kept_when_it_can_work() {
         let mut o = ExportOptions {
             codec: Codec::H264,
@@ -738,8 +754,11 @@ mod tests {
     fn auto_tries_the_graphics_card_first_and_the_processor_after() {
         let auto = ExportOptions::default().video_attempts();
         assert_eq!(auto.len(), 2);
-        assert!(joined(&auto[0]).contains("h264_nvenc"));
-        assert!(joined(&auto[1]).contains("libx264"));
+        assert_eq!(name(&auto[0]), "h264_nvenc");
+        assert_eq!(option(&auto[0], "preset"), Some("p5"));
+        assert_eq!(option(&auto[0], "cq"), Some("21"));
+        assert_eq!(name(&auto[1]), "libx264");
+        assert_eq!(option(&auto[1], "preset"), Some("veryfast"));
         let cpu = ExportOptions {
             encoder: Encoder::Cpu,
             ..ExportOptions::default()
@@ -752,8 +771,29 @@ mod tests {
         }
         .video_attempts();
         assert_eq!(gpu_h265_mp4.len(), 1);
-        assert!(joined(&gpu_h265_mp4[0]).contains("hevc_nvenc"));
-        assert!(joined(&gpu_h265_mp4[0]).contains("hvc1"));
+        assert_eq!(name(&gpu_h265_mp4[0]), "hevc_nvenc");
+        assert_eq!(option(&gpu_h265_mp4[0], "tag"), Some("hvc1"));
+        let sound = ExportOptions {
+            kind: Kind::Audio,
+            ..ExportOptions::default()
+        };
+        assert_eq!(sound.video_attempts(), [None]);
+    }
+
+    #[test]
+    fn every_encoder_an_export_can_ask_for_is_built_in() {
+        for &container in &Container::ALL {
+            for &codec in container.codecs() {
+                let o = ExportOptions {
+                    container,
+                    codec,
+                    ..ExportOptions::default()
+                };
+                for video in o.video_attempts() {
+                    assert!(media::has_encoder(name(&video)), "{video:?}");
+                }
+            }
+        }
     }
 
     #[test]
@@ -764,8 +804,8 @@ mod tests {
                 encoder: Encoder::Cpu,
                 ..ExportOptions::default()
             };
-            let args = &o.video_attempts()[0];
-            args[args.iter().position(|a| a == "-crf").unwrap() + 1]
+            option(&o.video_attempts()[0], "crf")
+                .unwrap()
                 .parse::<u32>()
                 .unwrap()
         };
@@ -774,7 +814,7 @@ mod tests {
     }
 
     #[test]
-    fn drawn_subtitles_scaling_and_cuts_go_into_one_graph() {
+    fn drawn_subtitles_and_scaling_run_on_the_whole_picture_before_the_cuts() {
         let o = ExportOptions {
             resolution: Resolution::P720,
             ..ExportOptions::default()
@@ -783,45 +823,93 @@ mod tests {
             start: 10.0,
             end: 20.0,
         }];
-        let args = o.ffmpeg_args(
+        let job = o.job(
             Path::new("in.mp4"),
             Some("s.ass"),
             (100.0, &cuts),
-            &[],
+            None,
             Path::new("out.part"),
         );
-        let all = joined(&args);
-        assert!(
-            all.contains("-filter_complex [0:v:0]subtitles=s.ass,scale=-2:'min(ih,720)',split=2"),
-            "{all}"
+        assert_eq!(
+            job.filters,
+            Filters::Cuts {
+                video: Some("subtitles=s.ass,scale=-2:'min(ih,720)'".into()),
+                parts: vec![(0.0, Some(10.0)), (20.0, None)],
+            }
         );
-        assert!(all.contains("-map [v] -map [a]"));
-        assert!(all.ends_with("-f mp4 -progress pipe:1 -nostats out.part"));
-        assert!(!all.contains("-vf"));
+        assert_eq!(
+            (job.format.as_str(), job.output.as_path()),
+            ("mp4", Path::new("out.part"))
+        );
+
+        let whole = o.job(
+            Path::new("in.mp4"),
+            Some("s.ass"),
+            (100.0, &[]),
+            None,
+            Path::new("o"),
+        );
+        assert_eq!(
+            whole.filters,
+            Filters::Direct {
+                video: Some("subtitles=s.ass,scale=-2:'min(ih,720)'".into()),
+                audio: AudioTracks::All,
+            },
+            "every sound track stays"
+        );
+        let plain = ExportOptions {
+            subtitles: SubtitleMode::Off,
+            ..ExportOptions::default()
+        };
+        let job = plain.job(
+            Path::new("in.mp4"),
+            None,
+            (100.0, &[]),
+            None,
+            Path::new("o"),
+        );
+        assert_eq!(
+            job.filters,
+            Filters::Direct {
+                video: None,
+                audio: AudioTracks::All,
+            }
+        );
     }
 
     #[test]
-    fn a_subtitle_track_is_a_second_input_in_the_container_s_own_format() {
-        for (container, codec) in [
-            (Container::Mp4, "mov_text"),
-            (Container::Mkv, "ass"),
-            (Container::Webm, "webvtt"),
+    fn a_subtitle_track_is_in_the_container_s_own_format() {
+        for (container, codec, sound) in [
+            (Container::Mp4, "mov_text", "aac"),
+            (Container::Mov, "mov_text", "aac"),
+            (Container::Mkv, "ass", "aac"),
+            (Container::Webm, "webvtt", "libopus"),
         ] {
             let o = ExportOptions {
                 container,
                 subtitles: SubtitleMode::Track,
                 ..ExportOptions::default()
             };
-            let all = joined(&o.ffmpeg_args(
+            let job = o.job(
                 Path::new("in.mp4"),
                 Some("s.srt"),
                 (100.0, &[]),
-                &[],
+                None,
                 Path::new("o"),
-            ));
-            assert!(all.contains("-i in.mp4 -i s.srt"), "{all}");
-            assert!(all.contains(&format!("-map 1:0 -c:s {codec}")), "{all}");
-            assert!(!all.contains("subtitles="), "a track is not drawn");
+            );
+            assert_eq!(
+                job.subtitles,
+                Some(SubtitleTrack {
+                    file: "s.srt".into(),
+                    codec: codec.into()
+                })
+            );
+            assert_eq!(job.audio.name, sound);
+            assert_eq!(job.format, container.ffmpeg_format());
+            assert!(
+                matches!(job.filters, Filters::Direct { video: None, .. }),
+                "a track is not drawn"
+            );
         }
     }
 
@@ -830,25 +918,66 @@ mod tests {
         let o = ExportOptions {
             kind: Kind::Audio,
             audio_format: AudioFormat::Flac,
+            resolution: Resolution::P720,
             ..ExportOptions::default()
         };
         assert_eq!(o.extension(), "flac");
-        let all =
-            joined(&o.ffmpeg_args(Path::new("in.mp4"), None, (100.0, &[]), &[], Path::new("o")));
-        assert!(all.contains("-map 0:a:0 -vn -c:a flac -f flac"), "{all}");
+        let job = o.job(
+            Path::new("in.mp4"),
+            None,
+            (100.0, &[]),
+            None,
+            Path::new("o"),
+        );
+        assert_eq!(
+            job.filters,
+            Filters::Direct {
+                video: None,
+                audio: AudioTracks::First,
+            }
+        );
+        assert_eq!(job.video, None);
+        assert_eq!(job.audio, EncoderSettings::new("flac"));
+        assert_eq!(job.format, "flac");
         let cuts = [Cut {
             start: 1.0,
             end: 2.0,
         }];
-        let cut = joined(&o.ffmpeg_args(
+        let cut = o.job(
             Path::new("in.mp4"),
             None,
             (100.0, &cuts),
-            &[],
+            None,
             Path::new("o"),
-        ));
-        assert!(cut.contains("-map [a] -vn"), "{cut}");
-        assert!(!cut.contains("[0:v:0]"), "{cut}");
+        );
+        assert_eq!(
+            cut.filters,
+            Filters::Cuts {
+                video: None,
+                parts: vec![(0.0, Some(1.0)), (2.0, None)],
+            }
+        );
+        for (format, codec, container) in [
+            (AudioFormat::Mp3, "libmp3lame", "mp3"),
+            (AudioFormat::M4a, "aac", "ipod"),
+            (AudioFormat::Wav, "pcm_s16le", "wav"),
+        ] {
+            let o = ExportOptions {
+                audio_format: format,
+                ..o.clone()
+            };
+            let job = o.job(
+                Path::new("in.mp4"),
+                None,
+                (100.0, &[]),
+                None,
+                Path::new("o"),
+            );
+            assert_eq!(
+                (job.audio.name.as_str(), job.format.as_str()),
+                (codec, container)
+            );
+        }
     }
 
     #[test]

@@ -1,12 +1,11 @@
-//! Playback session: ffmpeg children, the audio stream, the master clock, seek and pause.
+//! Playback session: the decoding threads, the audio stream, the master clock, seek and pause.
 //!
-//! ffmpeg decodes in child processes and writes raw `yuv420p` and float samples to pipes. The video
-//! thread publishes frames latest-wins and pipe backpressure throttles ffmpeg. A seek kills and
-//! restarts both children, keeping the last frame on screen until the first new one exists.
+//! The recording is decoded by the `media` crate on two threads, one for raw `yuv420p` frames and one for float
+//! samples. The video thread publishes frames latest-wins and only reads the next one when it is due; the sound
+//! waits for room in its ring. A seek cancels both threads and starts new ones, keeping the last frame on screen
+//! until the first new one exists.
 
-use std::io::Read;
-use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::*};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -15,13 +14,14 @@ use std::time::{Duration, Instant};
 use crate::i18n::tr;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{FromSample, OutputCallbackInfo, SampleFormat, SizedSample};
+use media::{AudioReader, Cancel, VideoFormat, VideoReader};
 use rtrb::{Consumer, Producer, RingBuffer};
 
-/// A drag on the seek bar reaches ffmpeg after this much quiet.
+/// A drag on the seek bar reaches the decoders after this much quiet.
 const SEEK_COALESCE: Duration = Duration::from_millis(150);
 /// Restart at the clock position when video falls this far behind.
 const LAG_RESTART_SECS: f64 = 2.0;
-/// Where a lag restart lands, ahead of the clock, since starting ffmpeg takes a moment.
+/// Where a lag restart lands, ahead of the clock, since opening the file again takes a moment.
 const LAG_RESTART_AHEAD_SECS: f64 = 0.5;
 const AUDIO_PREFILL_SECS: f64 = 0.1;
 const AUDIO_RING_SECS: usize = 2;
@@ -32,14 +32,11 @@ const MAX_SAMPLE: f32 = 1.0 - f32::EPSILON / 2.0;
 /// Buffers above this are freed, not kept, when the renderer briefly holds more than usual.
 const POOL_MAX: usize = 8;
 
-/// The only track played: `0:a:0`. There is no picker.
-const AUDIO_MAP: &str = "0:a:0";
-/// Capital V skips attached pictures.
-const VIDEO_MAP: &str = "0:V:0";
+/// Samples per channel the sound thread decodes before it looks at the ring again.
+const AUDIO_CHUNK_FRAMES: usize = 2048;
 
 #[derive(Clone, Debug)]
 pub struct Config {
-    pub ffmpeg: PathBuf,
     pub input: PathBuf,
     pub has_video: bool,
     pub width: u32,
@@ -91,10 +88,6 @@ impl Frame {
             &self.data[y + c..y + 2 * c],
         )
     }
-}
-
-fn frame_size(w: u32, h: u32) -> usize {
-    (w * h + 2 * (w / 2 * (h / 2))) as usize
 }
 
 /// Recycled frame buffers, kept for the whole session so a seek doesn't reallocate them.
@@ -291,7 +284,7 @@ pub struct Shared {
     /// The two halves of [`Shared::ended`]. A stream that isn't there counts as done.
     video_done: AtomicBool,
     audio_done: AtomicBool,
-    /// The video child gave no frame at all.
+    /// The video gave no frame at all.
     video_failed: AtomicBool,
     stop: AtomicBool,
     /// Audio stays silent and the clock stays frozen until the first new picture exists.
@@ -386,7 +379,7 @@ impl Shared {
         true
     }
 
-    /// A kill during a seek also ends the old pipe, and must not be taken for the end of the video.
+    /// A cancel during a seek also ends the old reader, and must not be taken for the end of the video.
     fn mark_video_done(&self, generation: u64, failed: bool) {
         let _latest = lock(&self.latest);
         if self.is_current(generation) {
@@ -414,80 +407,42 @@ impl Shared {
     }
 }
 
-// ------------------------------------------------------------------------- ffmpeg
-
-fn no_console(_cmd: &mut Command) {
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        _cmd.creation_flags(0x0800_0000);
-    }
-}
-
-fn base_command(cfg: &Config, start: f64) -> Command {
-    let mut cmd = Command::new(&cfg.ffmpeg);
-    cmd.args(["-nostdin", "-hide_banner", "-loglevel", "error"]);
-    if start > 0.0 {
-        cmd.args(["-ss", &format!("{start:.3}")]);
-    }
-    cmd.arg("-i").arg(&cfg.input);
-    cmd.stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    no_console(&mut cmd);
-    cmd
-}
-
-fn spawn_video(cfg: &Config, start: f64) -> std::io::Result<Child> {
-    let vf = format!(
-        "fps={},scale={}:{}:flags=fast_bilinear:out_color_matrix=bt709:out_range=tv,setsar=1,format=yuv420p",
-        cfg.fps, cfg.width, cfg.height
-    );
-    base_command(cfg, start)
-        .args(["-map", VIDEO_MAP, "-an", "-sn", "-dn", "-vf", &vf])
-        .args(["-f", "rawvideo", "pipe:1"])
-        .spawn()
-}
-
-fn spawn_audio(cfg: &Config, start: f64, channels: u16, rate: u32) -> std::io::Result<Child> {
-    base_command(cfg, start)
-        .args(["-map", AUDIO_MAP, "-vn", "-sn", "-dn"])
-        .args(["-ac", &channels.to_string(), "-ar", &rate.to_string()])
-        .args(["-f", "f32le", "pipe:1"])
-        .spawn()
-}
-
 // ------------------------------------------------------------------------- video thread
 
 struct VideoJob {
     shared: Arc<Shared>,
-    size: usize,
-    width: u32,
-    height: u32,
+    input: PathBuf,
+    format: VideoFormat,
     generation: u64,
     start: f64,
     /// The user seek this start answers, if any.
     seek: Option<u64>,
-    stdout: std::process::ChildStdout,
+    cancel: Cancel,
     seek_tx: mpsc::Sender<SeekCmd>,
 }
 
-fn video_thread(mut job: VideoJob) {
+fn video_thread(job: VideoJob) {
     let shared = job.shared.clone();
     let generation = job.generation;
     let interval = shared.frame_interval;
+    let format = job.format;
+    // a file that can't be opened ends like one that gives no frame
+    let mut reader = VideoReader::open(&job.input, job.start, format, &job.cancel).ok();
     let mut n: u64 = 0;
 
     loop {
-        let mut buf = shared.pool.take(job.size);
+        let mut buf = shared.pool.take(format.frame_len());
         let Some(frame) = Arc::get_mut(&mut buf) else {
             continue;
         };
-        if job.stdout.read_exact(&mut frame.data).is_err() {
+        let read = reader
+            .as_mut()
+            .is_some_and(|r| matches!(r.read(&mut frame.data), Ok(true)));
+        if !read {
             shared.pool.give(buf);
             shared.mark_video_done(generation, n == 0);
             if n == 0 && shared.is_current(generation) {
-                // a file ffmpeg can't decode: sound and subtitles may still work
+                // a picture that can't be decoded: sound and subtitles may still work
                 shared.seek_reached(job.seek);
                 shared.release_hold();
             }
@@ -497,8 +452,8 @@ fn video_thread(mut job: VideoJob) {
         frame.seq = NEXT_SEQ.fetch_add(1, Relaxed);
         frame.generation = generation;
         frame.pts = pts;
-        frame.width = job.width;
-        frame.height = job.height;
+        frame.width = format.width;
+        frame.height = format.height;
         let first = n == 0;
         n += 1;
 
@@ -718,39 +673,42 @@ fn open_audio(shared: &Arc<Shared>) -> Result<AudioOut, String> {
     })
 }
 
-fn audio_feeder(mut stdout: std::process::ChildStdout, mut producer: Producer<f32>) {
-    let mut bytes = vec![0u8; 16384];
-    let mut carry = 0usize;
+/// Decodes the sound from `start` into the ring, waiting while it is full. It ends at the end of the track, when
+/// cancelled or when the ring is thrown away; the callback takes the dropped producer for the end of the track.
+fn audio_thread(
+    input: &Path,
+    start: f64,
+    (rate, channels): (u32, u16),
+    mut producer: Producer<f32>,
+    cancel: &Cancel,
+) {
+    let Ok(mut reader) = AudioReader::open(input, start, rate, channels, cancel) else {
+        return;
+    };
+    let mut samples = vec![0.0; AUDIO_CHUNK_FRAMES * usize::from(channels)];
     loop {
-        let got = match stdout.read(&mut bytes[carry..]) {
+        let got = match reader.read(&mut samples) {
             Ok(0) | Err(_) => return,
             Ok(n) => n,
         };
-        let total = carry + got;
-        let whole = total - total % 4;
-        let mut offset = 0;
-        while offset < whole {
-            if producer.is_abandoned() {
+        let mut sent = 0;
+        while sent < got {
+            if producer.is_abandoned() || cancel.is_cancelled() {
                 return;
             }
-            let left = (whole - offset) / 4;
-            let n = left.min(producer.slots());
+            let n = (got - sent).min(producer.slots());
             if n == 0 {
                 std::thread::sleep(Duration::from_millis(5));
                 continue;
             }
             if let Ok(mut chunk) = producer.write_chunk(n) {
                 let (a, b) = chunk.as_mut_slices();
-                for s in a.iter_mut().chain(b.iter_mut()) {
-                    let c = &bytes[offset..offset + 4];
-                    *s = f32::from_le_bytes([c[0], c[1], c[2], c[3]]);
-                    offset += 4;
-                }
+                a.copy_from_slice(&samples[sent..sent + a.len()]);
+                b.copy_from_slice(&samples[sent + a.len()..sent + n]);
                 chunk.commit_all();
+                sent += n;
             }
         }
-        bytes.copy_within(whole..total, 0);
-        carry = total - whole;
     }
 }
 
@@ -763,9 +721,12 @@ enum SeekCmd {
     Stop,
 }
 
-struct Children {
-    video: Option<Child>,
-    audio: Option<Child>,
+/// What stops the decoding threads of the latest start. They are never joined: a cancelled one only drops what
+/// it holds, and a read waiting on the disk gives up.
+#[derive(Default)]
+struct Decoders {
+    video: Option<Cancel>,
+    audio: Option<Cancel>,
 }
 
 struct Audio {
@@ -776,7 +737,7 @@ struct Audio {
 struct Inner {
     shared: Arc<Shared>,
     cfg: Config,
-    children: Mutex<Children>,
+    decoders: Mutex<Decoders>,
     audio: Mutex<Option<Audio>>,
     seek_tx: mpsc::Sender<SeekCmd>,
 }
@@ -795,10 +756,9 @@ impl std::fmt::Debug for Session {
     }
 }
 
-fn kill(child: &mut Option<Child>) {
-    if let Some(mut c) = child.take() {
-        let _ = c.kill();
-        let _ = c.wait();
+fn stop_decoder(token: &mut Option<Cancel>) {
+    if let Some(cancel) = token.take() {
+        cancel.cancel();
     }
 }
 
@@ -814,15 +774,15 @@ fn clamp_seek(target: f64, duration: f64) -> f64 {
 impl Inner {
     fn start_at(self: &Arc<Self>, target: f64, seek: Option<u64>) {
         let shared = &self.shared;
-        let mut children = lock(&self.children);
+        let mut decoders = lock(&self.decoders);
         if shared.stop.load(Acquire) {
             return;
         }
         shared.clock.freeze_at(target);
         shared.hold.store(true, Release);
         let generation = shared.next_generation();
-        kill(&mut children.video);
-        kill(&mut children.audio);
+        stop_decoder(&mut decoders.video);
+        stop_decoder(&mut decoders.audio);
 
         let mut audio_guard = lock(&self.audio);
         let has_output = audio_guard.is_some();
@@ -836,28 +796,23 @@ impl Inner {
         if let Some(audio) = audio_guard.as_mut() {
             let out = &mut audio.out;
             while out.return_rx.pop().is_ok() {}
-            match spawn_audio(&self.cfg, target, out.channels, out.rate) {
-                Ok(mut child) => {
-                    let capacity = out.rate as usize * out.channels as usize * AUDIO_RING_SECS;
-                    let (producer, consumer) = RingBuffer::new(capacity);
-                    if let Some(stdout) = child.stdout.take() {
-                        std::thread::spawn(move || audio_feeder(stdout, producer));
+            let capacity = out.rate as usize * out.channels as usize * AUDIO_RING_SECS;
+            let (producer, consumer) = RingBuffer::new(capacity);
+            let cancel = Cancel::new();
+            decoders.audio = Some(cancel.clone());
+            let (input, format) = (self.cfg.input.clone(), (out.rate, out.channels));
+            std::thread::spawn(move || audio_thread(&input, target, format, producer, &cancel));
+            shared.clock.base.store(target.to_bits(), Release);
+            audio.pending = Some(Swap { consumer });
+            if !shared.is_paused() {
+                // the callback empties the one slot within a buffer or two
+                for _ in 0..40 {
+                    flush_swap(audio);
+                    if audio.pending.is_none() {
+                        break;
                     }
-                    children.audio = Some(child);
-                    shared.clock.base.store(target.to_bits(), Release);
-                    audio.pending = Some(Swap { consumer });
-                    if !shared.is_paused() {
-                        // the callback empties the one slot within a buffer or two
-                        for _ in 0..40 {
-                            flush_swap(audio);
-                            if audio.pending.is_none() {
-                                break;
-                            }
-                            std::thread::sleep(Duration::from_millis(5));
-                        }
-                    }
+                    std::thread::sleep(Duration::from_millis(5));
                 }
-                Err(_) => shared.audio_done.store(true, Release),
             }
         }
         drop(audio_guard);
@@ -867,35 +822,23 @@ impl Inner {
             shared.release_hold();
             return;
         }
-        let spawned = spawn_video(&self.cfg, target).and_then(|mut child| {
-            let stdout = child
-                .stdout
-                .take()
-                .ok_or_else(|| std::io::Error::other("no pipe"))?;
-            Ok((child, stdout))
-        });
-        match spawned {
-            Ok((child, stdout)) => {
-                let job = VideoJob {
-                    shared: shared.clone(),
-                    size: frame_size(self.cfg.width, self.cfg.height),
-                    width: self.cfg.width,
-                    height: self.cfg.height,
-                    generation,
-                    start: target,
-                    seek,
-                    stdout,
-                    seek_tx: self.seek_tx.clone(),
-                };
-                std::thread::spawn(move || video_thread(job));
-                children.video = Some(child);
-            }
-            Err(_) => {
-                shared.mark_video_done(generation, true);
-                shared.seek_reached(seek);
-                shared.release_hold();
-            }
-        }
+        let cancel = Cancel::new();
+        decoders.video = Some(cancel.clone());
+        let job = VideoJob {
+            shared: shared.clone(),
+            input: self.cfg.input.clone(),
+            format: VideoFormat {
+                width: self.cfg.width,
+                height: self.cfg.height,
+                fps: self.cfg.fps,
+            },
+            generation,
+            start: target,
+            seek,
+            cancel,
+            seek_tx: self.seek_tx.clone(),
+        };
+        std::thread::spawn(move || video_thread(job));
     }
 }
 
@@ -941,7 +884,7 @@ fn seek_worker(inner: Arc<Inner>, rx: mpsc::Receiver<SeekCmd>) {
 }
 
 impl Session {
-    /// Opens the audio device and starts ffmpeg, so call it off the UI thread.
+    /// Opens the audio device and starts decoding, so call it off the UI thread.
     pub fn start(cfg: Config, start_pos: f64) -> Self {
         let fps = if cfg.has_video { cfg.fps } else { 30.0 };
         let shared = Shared::new(fps, cfg.volume);
@@ -967,10 +910,7 @@ impl Session {
         let inner = Arc::new(Inner {
             shared,
             cfg,
-            children: Mutex::new(Children {
-                video: None,
-                audio: None,
-            }),
+            decoders: Mutex::default(),
             audio: Mutex::new(audio),
             seek_tx,
         });
@@ -1037,7 +977,7 @@ impl Session {
         shared.clock.freeze_at(at);
         shared.clock.audio_master.store(false, Release);
         *lock(&self.inner.audio) = None;
-        kill(&mut lock(&self.inner.children).audio);
+        stop_decoder(&mut lock(&self.inner.decoders).audio);
         shared.audio_done.store(true, Release);
         if !shared.is_paused() && !shared.hold.load(Acquire) {
             shared.clock.unfreeze_wall();
@@ -1051,9 +991,9 @@ impl Session {
         let _ = self.inner.seek_tx.send(SeekCmd::Stop);
         // the ring may hold 2 s of sound, so don't wait for it to drain
         *lock(&self.inner.audio) = None;
-        let mut children = lock(&self.inner.children);
-        kill(&mut children.video);
-        kill(&mut children.audio);
+        let mut decoders = lock(&self.inner.decoders);
+        stop_decoder(&mut decoders.video);
+        stop_decoder(&mut decoders.audio);
     }
 }
 
@@ -1234,7 +1174,7 @@ mod tests {
     }
 
     #[test]
-    fn a_killed_old_pipe_is_not_the_end_of_the_video() {
+    fn a_cancelled_old_reader_is_not_the_end_of_the_video() {
         let s = Shared::new(30.0, 1.0);
         s.next_generation();
         s.next_generation();
@@ -1260,10 +1200,16 @@ mod tests {
 
     #[test]
     fn planes_split_tightly_packed_yuv420() {
+        let size = VideoFormat {
+            width: 4,
+            height: 2,
+            fps: 30.0,
+        }
+        .frame_len();
         let f = Frame {
             width: 4,
             height: 2,
-            data: vec![0; frame_size(4, 2)],
+            data: vec![0; size],
             ..Frame::empty()
         };
         let (y, u, v) = f.planes();
@@ -1487,22 +1433,33 @@ mod tests {
         assert_eq!(r.cb.frames, 1);
     }
 
-    // ---- real ffmpeg, no window: `cargo test -p vipr player::session -- --ignored --test-threads=1`
+    // ---- real decoding, no window. The ones that need a sound device:
+    // `cargo test -p vipr player::session -- --ignored --test-threads=1`
 
-    fn make_clip(name: &str, video: bool) -> Option<(PathBuf, PathBuf)> {
-        let ffmpeg = engine::audio::find_ffmpeg()?;
+    /// Eight seconds of silence, with a test picture or without.
+    fn make_clip(name: &str, video: bool) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("vipr-player-test-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).ok()?;
+        std::fs::create_dir_all(&dir).unwrap();
         let clip = dir.join(name);
-        let mut cmd = Command::new(&ffmpeg);
-        cmd.args(["-y", "-hide_banner", "-loglevel", "error"]);
+        let mut graph = "anullsrc=r=48000:cl=stereo,atrim=duration=8[a]".to_string();
         if video {
-            cmd.args(["-f", "lavfi", "-i", "testsrc=s=320x180:r=30:d=8"]);
+            graph.push_str(";testsrc=s=320x180:r=30:d=8[v]");
         }
-        cmd.args(["-f", "lavfi", "-i", "anullsrc=r=48000:cl=stereo"]);
-        cmd.args(["-t", "8"]).arg(&clip);
-        assert!(cmd.status().ok()?.success());
-        Some((ffmpeg, clip))
+        let job = media::Job::Export(media::Export {
+            inputs: Vec::new(),
+            filters: media::Filters::Complex(graph),
+            video: video.then(|| {
+                media::EncoderSettings::new("libx264")
+                    .option("preset", "ultrafast")
+                    .option("g", 30)
+            }),
+            audio: media::EncoderSettings::new("aac"),
+            subtitles: None,
+            format: "mp4".into(),
+            output: clip.clone(),
+        });
+        media::run_job_with(&job, &Cancel::new(), &mut |_| {}).unwrap();
+        clip
     }
 
     fn wait_until(what: &str, secs: u64, f: impl Fn() -> bool) {
@@ -1513,9 +1470,8 @@ mod tests {
         }
     }
 
-    fn config(ffmpeg: PathBuf, input: PathBuf, device: bool, video: bool) -> Config {
+    fn config(input: PathBuf, device: bool, video: bool) -> Config {
         Config {
-            ffmpeg,
             input,
             has_video: video,
             width: 320,
@@ -1529,11 +1485,8 @@ mod tests {
     }
 
     fn drive_video_session(device: bool) {
-        let Some((ffmpeg, clip)) = make_clip(&format!("v{device}.mp4"), true) else {
-            eprintln!("no ffmpeg, skipped");
-            return;
-        };
-        let session = Session::start(config(ffmpeg, clip, device, true), 0.0);
+        let clip = make_clip(&format!("v{device}.mp4"), true);
+        let session = Session::start(config(clip, device, true), 0.0);
         let s = session.shared();
 
         // held until the surface exists
@@ -1571,24 +1524,21 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs ffmpeg"]
     fn real_video_on_the_wall_clock() {
         drive_video_session(false);
     }
 
     #[test]
-    #[ignore = "needs ffmpeg and an audio device"]
+    #[ignore = "needs an audio device"]
     fn real_video_with_the_audio_device() {
         drive_video_session(true);
     }
 
     #[test]
-    #[ignore = "needs ffmpeg and an audio device"]
+    #[ignore = "needs an audio device"]
     fn real_audio_only() {
-        let Some((ffmpeg, clip)) = make_clip("a.m4a", false) else {
-            return;
-        };
-        let session = Session::start(config(ffmpeg, clip, true, false), 0.0);
+        let clip = make_clip("a.m4a", false);
+        let session = Session::start(config(clip, true, false), 0.0);
         let s = session.shared();
         wait_until("clock starts", 20, || s.clock.now() > 0.3);
         session.seek(7.0);
@@ -1596,17 +1546,59 @@ mod tests {
         wait_until("end", 30, || s.ended());
     }
 
+    /// The sound thread without a device: the test takes what the callback would.
     #[test]
-    #[ignore = "needs ffmpeg"]
+    fn the_sound_fills_the_ring_from_the_start_point_to_the_end() {
+        let clip = make_clip("ring.m4a", false);
+        for (start, seconds) in [(0.0, 8.0), (5.0, 3.0)] {
+            // far smaller than the clip, so the thread has to wait for room
+            let (producer, mut consumer) = RingBuffer::new(4096);
+            let input = clip.clone();
+            let feeder = std::thread::spawn(move || {
+                audio_thread(&input, start, (16_000, 2), producer, &Cancel::new());
+            });
+            let mut samples = 0;
+            let began = Instant::now();
+            loop {
+                // looked at first: what is pushed before the producer is dropped is then still counted
+                let ended = consumer.is_abandoned();
+                let n = consumer.slots();
+                if n > 0 {
+                    consumer.read_chunk(n).unwrap().commit_all();
+                    samples += n;
+                } else if ended {
+                    break;
+                } else {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                assert!(began.elapsed().as_secs() < 30, "the sound never ended");
+            }
+            feeder.join().unwrap();
+            let got = samples as f64 / (16_000.0 * 2.0);
+            assert!((got - seconds).abs() < 0.1, "from {start}: {got} s");
+        }
+    }
+
+    #[test]
+    fn a_cancelled_sound_thread_does_not_wait_on_a_full_ring() {
+        let clip = make_clip("full.m4a", false);
+        let (producer, consumer) = RingBuffer::new(1024);
+        let cancel = Cancel::new();
+        let token = cancel.clone();
+        let feeder =
+            std::thread::spawn(move || audio_thread(&clip, 0.0, (48_000, 2), producer, &token));
+        wait_until("full ring", 20, || consumer.slots() == 1024);
+        cancel.cancel();
+        wait_until("thread end", 20, || feeder.is_finished());
+    }
+
+    #[test]
     fn undecodable_input_reports_failure() {
-        let Some(ffmpeg) = engine::audio::find_ffmpeg() else {
-            return;
-        };
         let dir = std::env::temp_dir().join(format!("vipr-player-bad-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let bad = dir.join("bad.mp4");
         std::fs::write(&bad, b"not media").unwrap();
-        let mut cfg = config(ffmpeg, bad, false, true);
+        let mut cfg = config(bad, false, true);
         cfg.has_audio = false;
         let session = Session::start(cfg, 0.0);
         let s = session.shared();
@@ -1615,18 +1607,19 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "needs ffmpeg"]
-    fn closing_kills_the_children() {
-        let Some((ffmpeg, clip)) = make_clip("k.mp4", true) else {
-            return;
-        };
-        let session = Session::start(config(ffmpeg, clip, false, true), 0.0);
+    fn closing_stops_the_decoding() {
+        let clip = make_clip("k.mp4", true);
+        let session = Session::start(config(clip, false, true), 0.0);
         let s = session.shared();
         wait_until("first frame", 20, || s.latest().seq > 0);
+        let token = lock(&session.inner.decoders).video.clone().unwrap();
         session.shutdown();
-        assert!(lock(&session.inner.children).video.is_none());
+        assert!(token.is_cancelled());
+        assert!(lock(&session.inner.decoders).video.is_none());
+        // the thread lets go of what it holds: only the session and this test are left
+        wait_until("thread end", 20, || Arc::strong_count(&s) == 2);
         // a seek after closing must not start anything
         session.inner.start_at(1.0, None);
-        assert!(lock(&session.inner.children).video.is_none());
+        assert!(lock(&session.inner.decoders).video.is_none());
     }
 }
