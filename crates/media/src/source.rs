@@ -275,10 +275,8 @@ impl Decoder {
                 }
                 if first && stand_in {
                     out.extend(Self::before(index, &frame).map(Queued::Fill));
-                } else if let Some(held) = &self.held {
-                    out.extend(Self::repeat(index, held, frame.pts).map(Queued::Fill));
                 }
-                self.held = frame.share().ok();
+                out.extend(self.hold(index, &frame).map(Queued::Fill));
             } else {
                 match self.stamp_audio(&mut frame, origin) {
                     Some(gap) if gap > 0 => {
@@ -290,6 +288,20 @@ impl Decoder {
             }
             out.push_back(Queued::Event(Event::Frame(index, frame)));
         }
+    }
+
+    /// The picture held until `next`, repeated up to it. Only ever forward: a stretch filled once is not filled
+    /// again, however the times go back and forth.
+    fn hold(&mut self, index: usize, next: &Frame) -> Option<Fill> {
+        if self.held.as_ref().is_some_and(|held| next.pts <= held.pts) {
+            return None;
+        }
+        let fill = self
+            .held
+            .as_ref()
+            .and_then(|held| Self::repeat(index, held, next.pts));
+        self.held = next.share().ok();
+        fill
     }
 
     /// The first picture repeated over the time before it, if there is any.
@@ -817,14 +829,39 @@ mod tests {
         assert!(Decoder::before(0, &frame).is_none(), "{}", frame.pts);
     }
 
-    #[test]
-    fn a_fill_past_the_limit_is_refused() {
+    /// A small picture with real buffers, so that it can be shared.
+    fn blank() -> Frame {
         let mut frame = Frame::new();
         frame.format = ffi::AVPixelFormat::AV_PIX_FMT_GRAY8 as c_int;
         frame.width = 2;
         frame.height = 2;
         // SAFETY: our own frame, described before its buffers are made
         assert_eq!(unsafe { ffi::av_frame_get_buffer(frame.as_ptr(), 0) }, 0);
+        frame
+    }
+
+    /// Times that go back and forth fill the stretch between them once, not once each time round.
+    #[test]
+    fn a_stretch_is_filled_only_once() {
+        let mut decoder = decoder(rational(1, 1_000), true);
+        let mut filled = 0;
+        for n in 0..20 {
+            let mut frame = blank();
+            frame.best_effort_timestamp = (n % 2) * MAX_GAP_SECS * 1_000;
+            decoder.stamp_video(&mut frame, 0, &Heard::default());
+            if let Some(fill) = decoder.hold(0, &frame) {
+                filled += fill.end - fill.at;
+            }
+        }
+        assert!(
+            (1..=MAX_GAP_SECS * 1_000).contains(&filled),
+            "filled {filled} ms"
+        );
+    }
+
+    #[test]
+    fn a_fill_past_the_limit_is_refused() {
+        let mut frame = blank();
         frame.time_base = rational(1, 1_000);
         frame.duration = 33;
         frame.pts = MAX_GAP_SECS * 1_000;
