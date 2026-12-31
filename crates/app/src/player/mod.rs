@@ -28,12 +28,13 @@ use iced::{Alignment, Color, Element, Length, Subscription, Task};
 
 use crate::fade;
 use crate::icons;
+use crate::layout::flow;
 use crate::out::{JobKind, JobRef, Out, Position, content_align};
 use crate::theme::{self, Tokens};
 
 use crate::i18n::{column, container, row, tr};
 use media::Probe;
-use session::{Config, Session, Shared};
+use session::{Config, SEEK_MARGIN, Session, Shared};
 pub use subs::{AiDiff, SubCue, TranslatedLines, translated_lines, translation_languages};
 use subs::{Track, TrackSet, load_tracks};
 
@@ -380,6 +381,21 @@ fn sync_subtitle(state: &mut State) {
     state.leaving = std::mem::replace(&mut state.shown, line).map(|s| Shown { since, ..s });
 }
 
+/// There is nothing to see yet: the file is being opened, or its first picture hasn't arrived.
+pub fn is_opening(state: &State) -> bool {
+    match state.phase {
+        Phase::Opening => true,
+        Phase::Playing => {
+            state.has_video
+                && state.picture_since.is_none()
+                && !state.finished
+                && !state.no_surface
+                && !state.video_failure_told
+        }
+        _ => false,
+    }
+}
+
 /// Something on screen is mid-fade, so it needs a redraw every frame.
 pub fn is_fading(state: &State) -> bool {
     if state.phase != Phase::Playing {
@@ -411,6 +427,34 @@ fn apply_volume(state: &State) {
     }
 }
 
+/// Where playback goes on reaching a cut.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Skip {
+    To(f64),
+    /// Nothing is left to play.
+    ToEnd,
+}
+
+/// What to do at `position` when it is inside a cut. A seek lands no later than [`SEEK_MARGIN`] before the end, so a
+/// cut reaching that far can't be seeked past: it would be seeked over and over.
+fn skip_cut(cuts: &[Cut], position: f64, duration: f64) -> Option<Skip> {
+    let cut = cuts::cut_at(cuts, position)?;
+    Some(if duration > 0.0 && cut.end >= duration - SEEK_MARGIN {
+        Skip::ToEnd
+    } else {
+        Skip::To(cut.end)
+    })
+}
+
+/// Played to the end: paused there. The caller pauses the session.
+fn finish(state: &mut State) {
+    state.finished = true;
+    state.paused = true;
+    if state.duration > 0.0 {
+        state.position = state.duration;
+    }
+}
+
 fn tick(state: &mut State) {
     let (Some(session), Some(shared)) = (state.session.clone(), state.shared.clone()) else {
         return;
@@ -424,13 +468,18 @@ fn tick(state: &mut State) {
     let clock = shared.clock.now();
     state.position = state.seek_target.unwrap_or(clock);
     // cuts are skipped while playing, so what plays is what an export will hold
-    if !state.paused
-        && !state.finished
-        && state.seek_target.is_none()
-        && let Some(cut) = cuts::cut_at(&state.cuts, state.position).copied()
-    {
-        seek(state, cut.end);
-        return;
+    if !state.paused && !state.finished && state.seek_target.is_none() {
+        match skip_cut(&state.cuts, state.position, state.duration) {
+            Some(Skip::To(end)) => {
+                seek(state, end);
+                return;
+            }
+            Some(Skip::ToEnd) => {
+                finish(state);
+                session.set_paused(true);
+            }
+            None => {}
+        }
     }
 
     if session.take_audio_failure() {
@@ -461,12 +510,8 @@ fn tick(state: &mut State) {
 
     let past_end = state.duration > 0.0 && clock >= state.duration + END_GRACE_SECS;
     if !state.finished && !shared.is_seeking() && (shared.ended() || past_end) {
-        state.finished = true;
-        state.paused = true;
+        finish(state);
         session.set_paused(true);
-        if state.duration > 0.0 {
-            state.position = state.duration;
-        }
     }
 }
 
@@ -1116,7 +1161,8 @@ fn controls<'a>(
         clock_text(state.position)
     };
 
-    let transport = row![
+    // in groups, so a narrow window moves a whole group to the next line; the volume keeps its place
+    let playback = row![
         tool(
             play_icon,
             24.0,
@@ -1125,7 +1171,10 @@ fn controls<'a>(
             t
         ),
         tool(icons::STOP, 18.0, tr!("Stop"), Msg::Stop, t),
-        space().width(8),
+    ]
+    .spacing(2)
+    .align_y(Alignment::Center);
+    let jumps = row![
         tool(
             icons::SKIP_BACK,
             18.0,
@@ -1154,7 +1203,10 @@ fn controls<'a>(
             Msg::NextLine,
             t
         ),
-        space().width(12),
+    ]
+    .spacing(2)
+    .align_y(Alignment::Center);
+    let cutting = row![
         button(label(tr!("Cut start (I)")).size(13))
             .padding([5, 10])
             .style(theme::action(t, false))
@@ -1163,25 +1215,39 @@ fn controls<'a>(
             .padding([5, 10])
             .style(theme::action(t, state.cut_in.is_some()))
             .on_press_maybe(state.cut_in.is_some().then_some(Msg::CutEnd)),
-        space::horizontal(),
+    ]
+    .spacing(2);
+    let transport = row![
+        flow(
+            vec![playback.into(), jumps.into(), cutting.into()],
+            10.0,
+            Length::Fill
+        ),
         volume_box(state, t),
     ]
-    .spacing(2)
+    .spacing(8)
     .align_y(Alignment::Center);
 
-    let mut tracks = row![].spacing(4).align_y(Alignment::Center);
+    let mut tracks: Vec<Element<'a, Msg>> = vec![
+        label(status)
+            .size(12)
+            .color(t.text)
+            .width(Length::Fixed(96.0))
+            .into(),
+    ];
     for (i, track) in state.tracks.iter().enumerate() {
-        tracks = tracks.push(
+        tracks.push(
             button(label(track.label.as_str()).size(13))
                 .padding([4, 10])
                 .on_press(Msg::SelectTrack(i))
-                .style(theme::action(t, i == state.active)),
+                .style(theme::action(t, i == state.active))
+                .into(),
         );
     }
     if state.tracks.is_empty() {
-        tracks = tracks.push(label(tr!("No subtitles")).size(12).color(t.faint));
+        tracks.push(label(tr!("No subtitles")).size(12).color(t.faint).into());
     }
-    tracks = tracks.push(
+    tracks.push(
         button(
             row![
                 icons::icon(icons::REFRESH, 13.0, t.text),
@@ -1192,7 +1258,8 @@ fn controls<'a>(
         )
         .padding([4, 10])
         .on_press(Msg::ReloadTracks)
-        .style(theme::action(t, false)),
+        .style(theme::action(t, false))
+        .into(),
     );
     let find_label = match (
         finding_chapters,
@@ -1204,37 +1271,39 @@ fn controls<'a>(
         (None, false, true) => tr!("Chapters out of date: find again").to_string(),
         (None, false, false) => tr!("Find chapters again").to_string(),
     };
-    tracks = tracks.push(
+    tracks.push(
         button(label(find_label).size(13))
             .padding([4, 10])
             .on_press_maybe(finding_chapters.is_none().then_some(Msg::FindChapters))
-            .style(theme::action(t, false)),
+            .style(theme::action(t, false))
+            .into(),
     );
     let export_label = match exporting {
         Some(done) => tr!("Exporting... {0}", crate::jobs::percent_text(done)),
         None => tr!("Export video").to_string(),
     };
-    tracks = tracks.push(
+    tracks.push(
         button(label(export_label).size(13))
             .padding([4, 10])
             .on_press_maybe(exporting.is_none().then_some(Msg::ExportVideo))
-            .style(theme::action(t, false)),
+            .style(theme::action(t, false))
+            .into(),
     );
     let chapter_title = chapter_at(&state.chapters, state.position)
         .map_or("", |i| state.chapters[i].title.as_str());
     let status_line = container(
         row![
-            label(status)
-                .size(12)
-                .color(t.text)
-                .width(Length::Fixed(96.0)),
-            tracks,
-            space::horizontal(),
-            label(chapter_title)
-                .size(12)
-                .color(t.muted)
-                .shaping(Shaping::Advanced)
-                .wrapping(Wrapping::None),
+            flow(tracks, 8.0, Length::Fill),
+            // cut off rather than squeeze the buttons when the chapter's name is long
+            container(
+                label(chapter_title)
+                    .size(12)
+                    .color(t.muted)
+                    .shaping(Shaping::Advanced)
+                    .wrapping(Wrapping::None),
+            )
+            .max_width(220)
+            .clip(true),
             label(time).size(12).color(t.text),
         ]
         .spacing(8)
@@ -1247,10 +1316,10 @@ fn controls<'a>(
     let mut col = column![].spacing(6);
     if state.no_surface {
         col = col.push(
-            label(
+            label(tr!(
                 "The picture can't be drawn right now: no GPU backend, or the window is \
-                 minimized. Sound and subtitles continue.",
-            )
+                 minimized. Sound and subtitles continue."
+            ))
             .size(12)
             .color(t.warn),
         );
@@ -1290,8 +1359,13 @@ fn black<'a>(content: Element<'a, Msg>) -> Element<'a, Msg> {
         .into()
 }
 
+/// The spinner in the middle of the picture, while there is nothing to see yet.
+fn waiting<'a>(clock: f32) -> Element<'a, Msg> {
+    center(icons::spinner(clock, 36.0, Color::WHITE)).into()
+}
+
 /// Black behind the shader, so the theme background can't show there whatever the shader does.
-fn video_area(state: &State) -> Element<'_, Msg> {
+fn video_area(state: &State, clock: f32) -> Element<'_, Msg> {
     let picture: Element<'_, Msg> = match &state.shared {
         Some(shared) => black(
             shader(surface::VideoProgram {
@@ -1315,6 +1389,9 @@ fn video_area(state: &State) -> Element<'_, Msg> {
                     0.0,
                 )),
         );
+    }
+    if is_opening(state) {
+        layers = layers.push(waiting(clock));
     }
     if let Some(s) = state
         .leaving
@@ -1432,19 +1509,21 @@ pub fn is_playing(state: &State) -> bool {
 }
 
 /// `marks` are drawn as ticks on the seek bar. They are owned by `marks_ui`. `finding_chapters` says how far a chapters
-/// run for this recording is, when one is waiting or running.
+/// run for this recording is, when one is waiting or running. `clock` drives the spinner.
 pub fn view<'a>(
     state: &'a State,
     tokens: Tokens,
     marks: &'a [Mark],
     jobs: (Option<f32>, Option<f32>),
+    clock: f32,
 ) -> Element<'a, Msg> {
     match &state.phase {
-        Phase::Idle | Phase::Opening => black(space().into()),
+        Phase::Idle => black(space().into()),
+        Phase::Opening => black(waiting(clock)),
         Phase::Failed(reason) => message_area(tokens, reason, Some(tr!("Try again"))),
         Phase::Playing => {
             let main = if state.has_video {
-                video_area(state)
+                video_area(state, clock)
             } else {
                 transcript_area(state, tokens)
             };
@@ -1717,6 +1796,31 @@ mod tests {
             ],
             ..State::default()
         }
+    }
+
+    #[test]
+    fn a_cut_that_reaches_the_end_finishes_instead_of_seeking_for_ever() {
+        let cut = |start, end| Cut { start, end };
+        let cuts = [cut(10.0, 20.0), cut(90.0, 100.0)];
+        assert_eq!(skip_cut(&cuts, 15.0, 100.0), Some(Skip::To(20.0)));
+        assert_eq!(skip_cut(&cuts, 95.0, 100.0), Some(Skip::ToEnd));
+        assert_eq!(skip_cut(&cuts, 50.0, 100.0), None);
+        // ending within the half second a seek keeps clear of counts as the end
+        assert_eq!(skip_cut(&[cut(90.0, 99.6)], 95.0, 100.0), Some(Skip::ToEnd));
+        assert_eq!(
+            skip_cut(&[cut(90.0, 99.4)], 95.0, 100.0),
+            Some(Skip::To(99.4))
+        );
+        // an unknown length can't be run past
+        assert_eq!(skip_cut(&cuts, 95.0, 0.0), Some(Skip::To(100.0)));
+
+        let mut state = playing_state();
+        state.duration = 100.0;
+        state.position = 95.0;
+        finish(&mut state);
+        assert!(state.finished && state.paused);
+        assert_eq!(state.position, 100.0);
+        assert!(!wants_tick(&state));
     }
 
     #[test]
@@ -2062,13 +2166,34 @@ mod tests {
                 phase,
                 ..State::default()
             };
-            drop(view(&s, t, &marks, (None, None)));
+            drop(view(&s, t, &marks, (None, None), 0.0));
         }
         let mut audio = playing_state();
         audio.has_video = false;
         audio.duration = 10.0;
-        drop(view(&audio, t, &marks, (None, None)));
+        drop(view(&audio, t, &marks, (None, None), 0.0));
         let video = playing_state();
-        drop(view(&video, t, &marks, (None, None)));
+        drop(view(&video, t, &marks, (None, None), 0.0));
+    }
+
+    #[test]
+    fn the_spinner_turns_until_there_is_a_picture_or_none_will_come() {
+        let mut state = playing_state();
+        assert!(is_opening(&state), "no picture yet");
+        state.picture_since = Some(Instant::now());
+        assert!(!is_opening(&state));
+        for give_up in [
+            |s: &mut State| s.no_surface = true,
+            |s: &mut State| s.video_failure_told = true,
+            |s: &mut State| s.has_video = false,
+        ] {
+            let mut state = playing_state();
+            give_up(&mut state);
+            assert!(!is_opening(&state));
+        }
+        state.phase = Phase::Opening;
+        assert!(is_opening(&state));
+        state.phase = Phase::Failed("reason".to_string());
+        assert!(!is_opening(&state));
     }
 }

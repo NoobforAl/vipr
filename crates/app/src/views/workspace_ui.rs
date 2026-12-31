@@ -94,6 +94,10 @@ pub struct State {
     voices: Option<(PathBuf, VoiceLibrary)>,
     /// The known voice whose name is being edited, and the name typed so far.
     voice_edit: Option<(u64, String)>,
+    /// The known voice waiting for "Forget?" to be answered.
+    forgetting: Option<u64>,
+    /// "Discard" of the unsaved project waits to be confirmed.
+    discarding: bool,
 }
 
 impl State {
@@ -120,6 +124,9 @@ pub enum Msg {
     SaveAs,
     SaveAsPicked(Option<PathBuf>),
     Restore,
+    /// "Discard" was pressed, and the answers to the question it asks.
+    DiscardAsk,
+    DiscardKeep,
     Discard,
     /// Move a recording (by job id) up or down.
     Move(u64, isize),
@@ -144,6 +151,9 @@ pub enum Msg {
     VoiceTyped(String),
     VoiceRenameSave,
     VoiceRenameCancel,
+    /// "Forget" was pressed, and the answers to the question it asks.
+    VoiceForgetAsk(u64),
+    VoiceForgetKeep,
     VoiceForget(u64),
 }
 
@@ -675,6 +685,7 @@ impl App {
     /// has none.
     pub(crate) fn ws_reload_voices(&mut self) {
         self.workspace.voice_edit = None;
+        self.workspace.forgetting = None;
         self.workspace.voices = self
             .workspace
             .open
@@ -711,6 +722,7 @@ impl App {
                     .map(|v| v.name.clone())
                     .unwrap_or_default();
                 self.workspace.voice_edit = Some((id, name));
+                self.workspace.forgetting = None;
                 Task::none()
             }
             Msg::VoiceTyped(typed) => {
@@ -729,8 +741,19 @@ impl App {
                 self.workspace.voice_edit = None;
                 Task::none()
             }
+            Msg::VoiceForgetAsk(id) => {
+                self.workspace.forgetting = Some(id);
+                Task::none()
+            }
+            Msg::VoiceForgetKeep => {
+                self.workspace.forgetting = None;
+                Task::none()
+            }
             Msg::VoiceForget(id) => {
-                self.ws_change_voices(|l| l.forget(id));
+                // only the voice that was asked about
+                if self.workspace.forgetting.take() == Some(id) {
+                    self.ws_change_voices(|l| l.forget(id));
+                }
                 Task::none()
             }
             Msg::New => {
@@ -848,8 +871,18 @@ impl App {
                 Some((path, _)) => self.ws_update(Msg::Picked(Some(path))),
                 None => Task::none(),
             },
+            Msg::DiscardAsk => {
+                self.workspace.discarding = self.workspace.restorable.is_some();
+                Task::none()
+            }
+            Msg::DiscardKeep => {
+                self.workspace.discarding = false;
+                Task::none()
+            }
             Msg::Discard => {
-                if let Some((path, _)) = self.workspace.restorable.take() {
+                if std::mem::take(&mut self.workspace.discarding)
+                    && let Some((path, _)) = self.workspace.restorable.take()
+                {
                     let _ = workspace::remove_temporary(&path, &self.workspace.root());
                 }
                 Task::none()
@@ -1103,39 +1136,49 @@ impl App {
                 .into(),
         );
         // The row wraps, so on a narrow window the buttons drop to a second line instead of running off the edge.
-        let bar = container(
-            row(items)
-                .spacing(6)
-                .align_y(Alignment::Center)
-                .wrap()
-                .vertical_spacing(6),
-        )
-        .padding([8, 12])
-        .width(Length::Fill)
-        .style(theme::card(t));
+        let bar = container(crate::layout::flow(items, 6.0, Length::Shrink))
+            .padding([8, 12])
+            .width(Length::Fill)
+            .style(theme::card(t));
 
         let mut col = column![bar].spacing(10);
         if let Some((_, clips)) = &ws.restorable {
+            let button = |label: &'static str, msg: Msg, primary: bool| {
+                button(text(label).size(12))
+                    .padding([6, 12])
+                    .style(move |theme_, status| {
+                        if primary {
+                            theme::primary(t)(theme_, status)
+                        } else {
+                            theme::outline_btn(t)(theme_, status)
+                        }
+                    })
+                    .on_press(Message::Workspace(msg))
+            };
+            let (question, yes, no) = if ws.discarding {
+                (
+                    tr!("Discard the unsaved project? It can't be brought back.").to_string(),
+                    button(tr!("Discard"), Msg::Discard, true),
+                    button(tr!("Keep"), Msg::DiscardKeep, false),
+                )
+            } else {
+                (
+                    trn!(
+                        *clips,
+                        "A project you didn't save last time has {n} recording.",
+                        "A project you didn't save last time has {n} recordings."
+                    ),
+                    button(tr!("Restore"), Msg::Restore, true),
+                    button(tr!("Discard"), Msg::DiscardAsk, false),
+                )
+            };
             col = col.push(
                 container(
                     row![
                         icons::icon(icons::INFO, 18.0, t.accent),
-                        text(trn!(
-                            *clips,
-                            "A project you didn't save last time has {n} recording.",
-                            "A project you didn't save last time has {n} recordings."
-                        ))
-                        .size(13)
-                        .color(t.text)
-                        .width(Length::Fill),
-                        button(text(tr!("Restore")).size(12))
-                            .padding([6, 12])
-                            .style(theme::primary(t))
-                            .on_press(Message::Workspace(Msg::Restore)),
-                        button(text(tr!("Discard")).size(12))
-                            .padding([6, 12])
-                            .style(theme::outline_btn(t))
-                            .on_press(Message::Workspace(Msg::Discard)),
+                        text(question).size(13).color(t.text).width(Length::Fill),
+                        yes,
+                        no,
                     ]
                     .spacing(10)
                     .align_y(Alignment::Center),
@@ -1238,7 +1281,7 @@ impl App {
                             has_clips.then_some(Message::Workspace(Msg::SaveAs))
                         ),
                         button(text(tr!("Recordings")).size(13))
-                            .padding([7, 14])
+                            .padding([6, 12])
                             .style(theme::primary(t))
                             .on_press(Message::Back),
                     ]
@@ -1329,20 +1372,22 @@ impl App {
             )
         };
 
+        // A heading sits closer to what it names than to the section above it, so each one reads as a group.
+        let page = column![
+            header,
+            column![heading(tr!("Current project")), current].spacing(10),
+            column![heading(tr!("Recent projects")), recent].spacing(10),
+            column![heading(tr!("Known voices")), self.ws_voices(t)].spacing(10),
+            column![heading(tr!("History")), history].spacing(10),
+        ]
+        .spacing(28);
         scrollable(
             container(
-                // A heading sits closer to what it names than to the section above it, so each one reads as a group.
-                column![
-                    header,
-                    column![heading(tr!("Current project")), current].spacing(10),
-                    column![heading(tr!("Recent projects")), recent].spacing(10),
-                    column![heading(tr!("Known voices")), self.ws_voices(t)].spacing(10),
-                    column![heading(tr!("History")), history].spacing(10),
-                ]
-                .spacing(28),
+                container(page)
+                    .padding(if narrow { 16 } else { 28 })
+                    .max_width(crate::layout::PAGE_WIDTH),
             )
-            .padding(if narrow { 16 } else { 28 })
-            .max_width(980),
+            .center_x(Length::Fill),
         )
         .style(theme::scroll(t))
         .width(Length::Fill)
@@ -1410,7 +1455,8 @@ impl App {
                 .into(),
                 None => {
                     let samples = voice.prints.len();
-                    row![
+                    let asking = self.workspace.forgetting == Some(voice.id);
+                    let mut top: Vec<Element<'_, Message>> = vec![
                         icons::icon(icons::BOOKMARK, 16.0, t.accent),
                         column![
                             text(crate::clean_separators(&voice.name))
@@ -1426,19 +1472,45 @@ impl App {
                             .color(t.muted),
                         ]
                         .spacing(2)
-                        .width(Length::Fill),
+                        .width(Length::Fill)
+                        .into(),
                         button(text(tr!("Rename")).size(13))
                             .padding([7, 12])
                             .style(theme::outline_btn(t))
-                            .on_press(Message::Workspace(Msg::VoiceRename(voice.id))),
-                        button(text(tr!("Forget")).size(13))
-                            .padding([7, 12])
-                            .style(theme::outline_btn(t))
-                            .on_press(Message::Workspace(Msg::VoiceForget(voice.id))),
-                    ]
-                    .spacing(12)
-                    .align_y(Alignment::Center)
-                    .into()
+                            .on_press(Message::Workspace(Msg::VoiceRename(voice.id)))
+                            .into(),
+                    ];
+                    if !asking {
+                        top.push(
+                            button(text(tr!("Forget")).size(13))
+                                .padding([7, 12])
+                                .style(theme::outline_btn(t))
+                                .on_press(Message::Workspace(Msg::VoiceForgetAsk(voice.id)))
+                                .into(),
+                        );
+                    }
+                    let mut line = column![row(top).spacing(12).align_y(Alignment::Center)];
+                    if asking {
+                        line = line.push(
+                            row![
+                                text(tr!("Forget this voice?"))
+                                    .size(13)
+                                    .color(t.text)
+                                    .width(Length::Fill),
+                                button(text(tr!("Forget")).size(13))
+                                    .padding([7, 12])
+                                    .style(theme::primary(t))
+                                    .on_press(Message::Workspace(Msg::VoiceForget(voice.id))),
+                                button(text(tr!("Keep")).size(13))
+                                    .padding([7, 12])
+                                    .style(theme::outline_btn(t))
+                                    .on_press(Message::Workspace(Msg::VoiceForgetKeep)),
+                            ]
+                            .spacing(8)
+                            .align_y(Alignment::Center),
+                        );
+                    }
+                    line.spacing(8).into()
                 }
             };
             list = list.push(
@@ -1465,13 +1537,14 @@ impl App {
                 "" => e.kind.label().to_string(),
                 d => format!("{}: {}", e.kind.label(), crate::clean_separators(d)),
             };
-            let mut line = row![text(what).size(12).color(t.text).width(Length::Fill),].spacing(10);
+            let mut line: Vec<Element<'_, Message>> =
+                vec![text(what).size(12).color(t.text).width(Length::Fill).into()];
             let numbers = metrics_text(e);
             if !numbers.is_empty() {
-                line = line.push(text(numbers).size(12).color(t.muted));
+                line.push(text(numbers).size(12).color(t.muted).into());
             }
-            line = line.push(text(ago(e.t)).size(11).color(t.faint));
-            list = list.push(line);
+            line.push(text(ago(e.t)).size(11).color(t.faint).into());
+            list = list.push(row(line).spacing(10));
         }
         container(list)
             .padding(12)
@@ -2292,6 +2365,54 @@ mod tests {
         app.ws_add_loaded(load_clips(None, w.clone(), ids.clone()));
         app.ws_add_loaded(load_clips(None, w, ids));
         assert_eq!(order(&app), ["a.mp4", "b.mp4"]);
+    }
+
+    #[test]
+    fn an_unsaved_project_is_discarded_only_after_a_yes() {
+        let dir = TestDir::new("discard");
+        let mut app = app_in(&dir);
+        add(&mut app, &dir, "a.mp4");
+        saver::wait();
+        let path = app.workspace.open.take().unwrap().path;
+        app.workspace.restorable = Some((path.clone(), 1));
+
+        // without the question having been asked, nothing is lost
+        let _ = app.ws_update(Msg::Discard);
+        assert!(path.exists() && app.workspace.restorable.is_some());
+
+        let _ = app.ws_update(Msg::DiscardAsk);
+        assert!(app.workspace.discarding && path.exists());
+        let _ = app.ws_update(Msg::DiscardKeep);
+        assert!(!app.workspace.discarding && path.exists());
+
+        let _ = app.ws_update(Msg::DiscardAsk);
+        let _ = app.ws_update(Msg::Discard);
+        assert!(!path.exists() && app.workspace.restorable.is_none());
+    }
+
+    #[test]
+    fn a_voice_is_forgotten_only_after_a_yes() {
+        let dir = TestDir::new("forget");
+        let mut app = app_in(&dir);
+        let project = dir.0.join("P.vipr");
+        Workspace::new("P").save(&project).unwrap();
+        let library: VoiceLibrary = serde_json::from_value(serde_json::json!({
+            "version": 1,
+            "embedding_model": "m",
+            "voices": [{"id": 1, "name": "Sam", "prints": []}],
+        }))
+        .unwrap();
+        app.workspace.voices = Some((project, library));
+        let voices = |app: &App| app.workspace.voices.as_ref().unwrap().1.voices.len();
+
+        let _ = app.ws_update(Msg::VoiceForget(1));
+        assert_eq!(voices(&app), 1, "not asked yet");
+        let _ = app.ws_update(Msg::VoiceForgetAsk(1));
+        let _ = app.ws_update(Msg::VoiceForgetKeep);
+        assert_eq!((voices(&app), app.workspace.forgetting), (1, None));
+        let _ = app.ws_update(Msg::VoiceForgetAsk(1));
+        let _ = app.ws_update(Msg::VoiceForget(1));
+        assert_eq!(voices(&app), 0);
     }
 
     #[test]

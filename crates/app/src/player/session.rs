@@ -762,10 +762,12 @@ fn stop_decoder(token: &mut Option<Cancel>) {
     }
 }
 
-/// Half a second before the end, so a seek still has something to show.
+/// A seek lands at least this far before the end, so it still has something to show.
+pub(super) const SEEK_MARGIN: f64 = 0.5;
+
 fn clamp_seek(target: f64, duration: f64) -> f64 {
     if duration > 0.0 {
-        target.clamp(0.0, (duration - 0.5).max(0.0))
+        target.clamp(0.0, (duration - SEEK_MARGIN).max(0.0))
     } else {
         target.max(0.0)
     }

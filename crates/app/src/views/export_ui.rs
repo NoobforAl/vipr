@@ -16,7 +16,9 @@ use crate::export::{
 };
 use crate::i18n::{column, container, row, text, tr, trn};
 use crate::icons;
+use crate::layout::flow;
 use crate::out::{JobKind, JobRef, Out};
+use crate::semibold;
 use crate::theme::{self, Tokens};
 
 #[derive(Debug, Default)]
@@ -607,7 +609,7 @@ fn style_section(state: &State, t: Tokens) -> Element<'_, Msg> {
         };
         // the button stands out while the frame shown is not what the export would make
         let hot = stale || state.preview.is_none();
-        let mut actions = row![
+        let mut actions: Vec<Element<'_, Msg>> = vec![
             button(text(label).size(12))
                 .padding([5, 10])
                 .style(move |theme_, status| {
@@ -617,22 +619,23 @@ fn style_section(state: &State, t: Tokens) -> Element<'_, Msg> {
                         theme::outline_btn(t)(theme_, status)
                     }
                 })
-                .on_press_maybe((!state.previewing).then_some(Msg::Preview)),
+                .on_press_maybe((!state.previewing).then_some(Msg::Preview))
+                .into(),
             button(text(tr!("Reset the style")).size(12))
                 .padding([5, 10])
                 .style(theme::outline_btn(t))
-                .on_press(Msg::ResetStyle),
-        ]
-        .spacing(8)
-        .align_y(Alignment::Center);
+                .on_press(Msg::ResetStyle)
+                .into(),
+        ];
         if let Some((_, at, _)) = &state.preview {
-            actions = actions.push(
+            actions.push(
                 text(tr!("A frame at {0}", engine::transcript::clock(*at)))
                     .size(12)
-                    .color(t.faint),
+                    .color(t.faint)
+                    .into(),
             );
         }
-        lines.push(actions.into());
+        lines.push(flow(actions, 8.0, Length::Shrink));
         if let Some(e) = &state.preview_error {
             lines.push(text(tr!("No preview: {e}")).size(12).color(t.bad).into());
         }
@@ -667,6 +670,40 @@ fn choice<'a>(label: &str, selected: bool, enabled: bool, msg: Msg, t: Tokens) -
         .into()
 }
 
+/// `choice`, switched off when there is a reason it can't be picked, which is shown on hover.
+fn choice_unless<'a>(
+    label: &str,
+    selected: bool,
+    why_not: Option<&'a str>,
+    msg: Msg,
+    t: Tokens,
+) -> Element<'a, Msg> {
+    let button = choice(label, selected, why_not.is_none(), msg, t);
+    match why_not {
+        Some(why) => icons::tip(button, why, t),
+        None => button,
+    }
+}
+
+/// Why a file of kind `container` can't hold video made with `codec`.
+fn codec_refusal(container: Container, codec: Codec) -> Option<&'static str> {
+    (!container.codecs().contains(&codec))
+        .then(|| tr!("This file format can't hold this codec. Choose another format."))
+}
+
+/// Why the graphics card can't make video with `codec`; `gpu` says whether there is a card that can make any.
+fn gpu_refusal(gpu: bool, codec: Codec) -> Option<&'static str> {
+    if !gpu {
+        Some(tr!("No NVIDIA graphics card was found on this computer."))
+    } else if codec.gpu_encoder().is_none() {
+        Some(tr!(
+            "The graphics card can't make this codec. Use the processor or another codec."
+        ))
+    } else {
+        None
+    }
+}
+
 /// A font choice, drawn in that font so it can be judged before it is picked.
 fn font_choice<'a>(name: &'static str, selected: bool, t: Tokens) -> Element<'a, Msg> {
     button(text(name).size(13).font(iced::Font::with_name(name)))
@@ -683,7 +720,8 @@ fn line<'a>(label: &'a str, items: Vec<Element<'a, Msg>>, t: Tokens) -> Element<
             .size(12)
             .color(t.muted)
             .width(Length::Fixed(110.0)),
-        row(items).spacing(6).wrap().vertical_spacing(6),
+        // Fill: it gets what the label leaves, whichever side the label is on
+        flow(items, 6.0, Length::Fill),
     ]
     .spacing(10)
     .align_y(Alignment::Center)
@@ -693,7 +731,7 @@ fn line<'a>(label: &'a str, items: Vec<Element<'a, Msg>>, t: Tokens) -> Element<
 fn section<'a>(title: &'a str, lines: Vec<Element<'a, Msg>>, t: Tokens) -> Element<'a, Msg> {
     let mut col = Column::new()
         .spacing(10)
-        .push(text(title).size(13).color(t.text));
+        .push(text(title).size(15).font(semibold()).color(t.text));
     for l in lines {
         col = col.push(l);
     }
@@ -707,7 +745,7 @@ fn section<'a>(title: &'a str, lines: Vec<Element<'a, Msg>>, t: Tokens) -> Eleme
 pub fn view(state: &State, t: Tokens) -> Element<'_, Msg> {
     let o = &state.options;
     let header = row![
-        text(tr!("Export")).size(18).color(t.text),
+        text(tr!("Export")).size(22).font(semibold()).color(t.text),
         space::horizontal(),
         icons::tip(
             button(icons::icon(icons::X, 16.0, t.text))
@@ -776,16 +814,15 @@ pub fn view(state: &State, t: Tokens) -> Element<'_, Msg> {
             let codecs = [Codec::H264, Codec::H265, Codec::Av1, Codec::Vp9]
                 .iter()
                 .map(|c| {
-                    choice(
+                    choice_unless(
                         c.label(),
                         o.codec == *c,
-                        o.container.codecs().contains(c),
+                        codec_refusal(o.container, *c),
                         Msg::Codec(*c),
                         t,
                     )
                 })
                 .collect();
-            let gpu_ok = state.gpu && o.codec.gpu_encoder().is_some();
             let encoders = vec![
                 choice(
                     tr!("Auto"),
@@ -794,10 +831,10 @@ pub fn view(state: &State, t: Tokens) -> Element<'_, Msg> {
                     Msg::Encoder(Encoder::Auto),
                     t,
                 ),
-                choice(
+                choice_unless(
                     tr!("Graphics card"),
                     o.encoder == Encoder::Gpu,
-                    gpu_ok,
+                    gpu_refusal(state.gpu, o.codec),
                     Msg::Encoder(Encoder::Gpu),
                     t,
                 ),
@@ -939,7 +976,7 @@ pub fn view(state: &State, t: Tokens) -> Element<'_, Msg> {
             .style(theme::outline_btn(t))
             .on_press(Msg::Close),
         button(text(tr!("Export...")).size(13))
-            .padding([8, 16])
+            .padding([8, 14])
             .style(theme::primary(t))
             .on_press(Msg::Export),
     ]
@@ -996,6 +1033,17 @@ mod tests {
             Path::new(r"C:\rec\REC002.mp4"),
             media
         ));
+    }
+
+    #[test]
+    fn a_choice_that_is_switched_off_has_a_reason() {
+        assert!(codec_refusal(Container::Mp4, Codec::H264).is_none());
+        assert!(codec_refusal(Container::Mp4, Codec::Vp9).is_some());
+        assert!(gpu_refusal(true, Codec::H264).is_none());
+        let no_card = gpu_refusal(false, Codec::H264);
+        let no_encoder = gpu_refusal(true, Codec::Vp9);
+        assert!(no_card.is_some() && no_encoder.is_some());
+        assert_ne!(no_card, no_encoder);
     }
 
     #[test]

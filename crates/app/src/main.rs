@@ -15,8 +15,10 @@ mod views;
 mod work;
 
 // The folders only organise the files; every module is still reached as `crate::<module>`.
-use ui::{fade, i18n, icons, kbutton, progress, theme};
-use views::{cloud_ui, export_ui, import_ui, marks_ui, profiles_ui, review_ui, workspace_ui};
+use ui::{fade, i18n, icons, kbutton, layout, progress, theme};
+use views::{
+    cloud_ui, export_ui, import_ui, lazy_rows, marks_ui, profiles_ui, review_ui, workspace_ui,
+};
 use work::{export, jobs, pipeline, saver, secret};
 
 use std::collections::{HashMap, HashSet};
@@ -36,9 +38,10 @@ use gpu_detect::Detection;
 use i18n::{column, container, row, text, tr, trn};
 use iced::futures::channel::mpsc;
 use iced::futures::{SinkExt, Stream, StreamExt};
+use iced::widget::text::Wrapping;
 use iced::widget::{
-    center, combo_box, mouse_area, opaque, pick_list, progress_bar, responsive, scrollable, space,
-    stack, svg, text_editor, text_input, toggler, tooltip,
+    center, combo_box, mouse_area, opaque, pick_list, progress_bar, responsive, scrollable, sensor,
+    space, stack, svg, text_editor, text_input, toggler, tooltip,
 };
 use iced::{
     Alignment, Color, Element, Font, Length, Size, Subscription, Task, event, font, keyboard,
@@ -190,6 +193,10 @@ fn main() -> iced::Result {
 /// True on macOS, where the window keeps its native traffic-light buttons. Windows and Linux share one look:
 /// we draw the title strip and the minimize / maximize / close buttons ourselves.
 const MAC: bool = cfg!(target_os = "macos");
+
+fn titlebar_height() -> f32 {
+    if MAC { 40.0 } else { 36.0 }
+}
 
 fn window_settings() -> window::Settings {
     let mut w = window::Settings {
@@ -435,8 +442,18 @@ enum Message {
     ToggleFullscreen,
     DragWindow,
     ResizeEdge(window::Direction),
+    Resized(Size),
     CloseWindow,
+    /// "Cancel" was pressed: ask first, the work done so far is thrown away.
+    AskCancel(u64),
+    KeepRunning,
     Cancel(u64),
+    /// Files are being dragged over the window, or no longer are.
+    FilesOver(bool),
+    /// A transcript row came near the view, left it, or was laid out this tall.
+    RowNear(usize),
+    RowFar(usize),
+    RowMeasured(usize, f32),
     OpenSettings,
     CloseSettings,
     /// Closes whichever dialog is open.
@@ -547,6 +564,14 @@ struct App {
     jobs: Vec<Job>,
     next_id: u64,
     running: Option<u64>,
+    /// The running transcription whose "Cancel?" waits for an answer.
+    confirm_cancel: Option<u64>,
+    /// Files are being dragged over the window.
+    dragging: bool,
+    /// The window's size, as last reported.
+    window_width: f32,
+    /// Which of the transcript rows are built.
+    lazy: lazy_rows::LazyRows,
     shown: usize,
     name_edits: Vec<String>,
     usage: Option<Usage>,
@@ -635,6 +660,10 @@ impl App {
             jobs: Vec::new(),
             next_id: 1,
             running: None,
+            confirm_cancel: None,
+            dragging: false,
+            window_width: 1040.0,
+            lazy: lazy_rows::LazyRows::default(),
             shown: PAGE,
             name_edits: Vec::new(),
             usage: None,
@@ -822,7 +851,7 @@ impl App {
             .unwrap_or_default();
         if !typed.is_empty() {
             // the name is used as it is shown, so a typed one is saved first
-            let _ = self.update(Message::SaveNames);
+            self.save_speaker_names();
         }
         let j = self
             .job(id)
@@ -851,6 +880,36 @@ impl App {
             .map_err(|e| remember_error_text(&e))?;
         library.save(&project).map_err(|e| e.to_string())?;
         Ok(name)
+    }
+
+    /// Gives the speakers of the open transcript the names typed and rewrites its files. True when they were written;
+    /// a failure is raised as a problem here.
+    fn save_speaker_names(&mut self) -> bool {
+        let Page::Transcript(id) = self.page else {
+            return false;
+        };
+        let edits = self.name_edits.clone();
+        let mut written = None;
+        if let Some(j) = self.job_mut(id)
+            && let Some(t) = j.transcript.as_mut()
+        {
+            for (i, n) in edits.iter().enumerate() {
+                if !n.trim().is_empty() {
+                    t.rename_speaker(i, n);
+                }
+            }
+            if let Some(paths) = &j.paths {
+                written = Some(pipeline::write_outputs(t, &paths.dir, &paths.stem).err());
+            }
+        }
+        match written {
+            Some(None) => true,
+            Some(Some(e)) => {
+                self.alert(&tr!("The speaker names could not be saved: {e}"));
+                false
+            }
+            None => false,
+        }
     }
 
     /// The open project's file when it is saved. An unsaved project has no place for known voices.
@@ -891,6 +950,7 @@ impl App {
             || self.notice.is_some()
             || self.notices.iter().any(|n| n.expires.is_some())
             || jobs::busy(&self.queue)
+            || (matches!(self.page, Page::Player(_)) && player::is_opening(&self.player))
     }
 
     /// Growing and shrinking arc, for "working on it" states.
@@ -1133,12 +1193,12 @@ impl App {
     }
 
     /// The video and its controls, next to the marks.
-    fn player_page(&self, id: u64) -> Element<'_, Message> {
+    fn player_page(&self, id: u64, size: Size) -> Element<'_, Message> {
         let t = theme::PLAYER;
         let marks = marks_ui::marks(&self.marks);
         let finding_chapters = jobs::pending(&self.queue, &out::JobKind::Chapters { job: id });
         let name = self.job(id).map(Job::name).unwrap_or_default();
-        let mut top = row![
+        let mut top: Vec<Element<'_, Message>> = vec![
             icons::tip(
                 button(icons::icon(icons::BACK, 18.0, t.text))
                     .padding([6, 10])
@@ -1147,19 +1207,26 @@ impl App {
                 tr!("Back to the transcript"),
                 t,
             ),
-            text(name).size(13).color(t.text).width(Length::Fill),
-        ]
-        .spacing(10)
-        .padding([6, 10])
-        .align_y(Alignment::Center);
+            text(name)
+                .size(13)
+                .color(t.text)
+                .width(Length::Fill)
+                .wrapping(Wrapping::WordOrGlyph)
+                .into(),
+        ];
         if self.reviewable.contains(&id) {
-            top = top.push(
+            top.push(
                 button(text(tr!("Review")).size(13))
                     .padding([6, 12])
                     .style(theme::action(t, false))
-                    .on_press(Message::Go(Page::Review(id))),
+                    .on_press(Message::Go(Page::Review(id)))
+                    .into(),
             );
         }
+        let top = row(top)
+            .spacing(10)
+            .padding([6, 10])
+            .align_y(Alignment::Center);
         let video = column![
             container(top).width(Length::Fill).style(theme::strip(t)),
             player::view(
@@ -1167,20 +1234,29 @@ impl App {
                 t,
                 marks,
                 (finding_chapters, jobs::export_progress(&self.queue, id)),
+                self.spin,
             )
             .map(Message::Player)
         ]
         .width(Length::Fill)
         .height(Length::Fill);
         let at = player::is_playing(&self.player).then(|| player::position(&self.player));
+        let place = layout::player_layout(size);
         let panel = marks_ui::view(
             &self.marks,
             t,
             at,
             player::cues(&self.player),
             player::current_cue(&self.player),
-        );
-        row![video, panel.map(Message::Marks)].into()
+            matches!(place, layout::PlayerLayout::Stacked(_)),
+        )
+        .map(Message::Marks);
+        match place {
+            layout::PlayerLayout::Beside => row![video, panel].into(),
+            layout::PlayerLayout::Stacked(height) => {
+                column![video, container(panel).height(Length::Fixed(height))].into()
+            }
+        }
     }
 
     // -------------------------------------------------------------- pipeline control
@@ -1429,7 +1505,49 @@ impl App {
                     None => write.chain(iced::exit()),
                 }
             }
+            Message::AskCancel(id) => {
+                if self.running == Some(id) {
+                    self.confirm_cancel = Some(id);
+                }
+                Task::none()
+            }
+            Message::KeepRunning => {
+                self.confirm_cancel = None;
+                Task::none()
+            }
+            Message::FilesOver(over) => {
+                self.dragging = over;
+                Task::none()
+            }
+            Message::Resized(size) => {
+                // the marks panel moves under the video, or back: that rebuilds its list at the top
+                let beside = |width| {
+                    layout::player_layout(Size::new(width, 0.0)) == layout::PlayerLayout::Beside
+                };
+                // the window's frame takes a pixel on each side
+                let width = size.width - 2.0;
+                let moved = beside(self.window_width) != beside(width);
+                self.window_width = width;
+                if moved && matches!(self.page, Page::Player(_)) {
+                    marks_ui::restore_scroll(&self.marks).map(Message::Marks)
+                } else {
+                    Task::none()
+                }
+            }
+            Message::RowNear(i) => {
+                self.lazy.came_near(i);
+                Task::none()
+            }
+            Message::RowFar(i) => {
+                self.lazy.went_away(i);
+                Task::none()
+            }
+            Message::RowMeasured(i, height) => {
+                self.lazy.measured(i, height);
+                Task::none()
+            }
             Message::Cancel(id) => {
+                self.confirm_cancel = None;
                 if self.running == Some(id) {
                     if let Some(j) = self.job_mut(id) {
                         j.cancelled = true;
@@ -1473,6 +1591,7 @@ impl App {
 
             Message::AddFiles => Task::perform(pick_files(), Message::FilesPicked),
             Message::FileDropped(path) => {
+                self.dragging = false;
                 if import_ui::is_open(&self.import) {
                     self.update(Message::Import(import_ui::Msg::FileDropped(path)))
                 } else {
@@ -1635,6 +1754,7 @@ impl App {
                         }
                         self.ws_job_done(id);
                         self.running = None;
+                        self.confirm_cancel = None;
                         let next = self.start_next();
                         // only when nothing else is left to do and the user stayed where they were
                         let idle = self.running.is_none() && !jobs::busy(&self.queue);
@@ -1659,6 +1779,7 @@ impl App {
                             }
                         }
                         self.running = None;
+                        self.confirm_cancel = None;
                         if was_cancelled {
                             return Task::none(); // cancel stops the whole queue
                         }
@@ -1682,6 +1803,7 @@ impl App {
                     self.auto_open = false;
                     self.translations.clear();
                     self.viewing = None;
+                    self.lazy.reset();
                     self.rebuild_rows(id);
                     self.note_review_files(id);
                     return self.load_translations(id, None);
@@ -1826,6 +1948,9 @@ impl App {
             }
             Message::RowAction(i, action) => {
                 // read-only: selecting and moving the caret are fine, typing and deleting are ignored
+                if matches!(action, text_editor::Action::Click(_)) {
+                    self.lazy.touched(i);
+                }
                 if !action.is_edit()
                     && let Some(c) = self.rows.get_mut(i)
                 {
@@ -1889,24 +2014,8 @@ impl App {
                 self.handle_out(out)
             }
             Message::SaveNames => {
-                if let Page::Transcript(id) = self.page {
-                    let edits = self.name_edits.clone();
-                    let mut failed = None;
-                    if let Some(j) = self.job_mut(id)
-                        && let Some(t) = j.transcript.as_mut()
-                    {
-                        for (i, n) in edits.iter().enumerate() {
-                            if !n.trim().is_empty() {
-                                t.rename_speaker(i, n);
-                            }
-                        }
-                        if let Some(paths) = &j.paths {
-                            failed = pipeline::write_outputs(t, &paths.dir, &paths.stem).err();
-                        }
-                    }
-                    if let Some(e) = failed {
-                        self.alert(&tr!("The speaker names could not be saved: {e}"));
-                    }
+                if self.save_speaker_names() {
+                    self.tell(tr!("Speaker names saved."));
                 }
                 Task::none()
             }
@@ -2138,6 +2247,7 @@ impl App {
 
     /// The selectable text of the rows built so far, in the language on show.
     fn rebuild_rows(&mut self, id: u64) {
+        self.lazy.forget_heights();
         let rows = self
             .job(id)
             .and_then(|j| j.transcript.as_ref())
@@ -2217,11 +2327,13 @@ impl App {
             frames,
             iced::system::theme_changes().map(Message::SystemTheme),
             window::close_requests().map(|_| Message::CloseWindow),
+            window::resize_events().map(|(_, size)| Message::Resized(size)),
             player::subscription(&self.player).map(Message::Player),
             event::listen_with(|ev, status, _id| match ev {
                 iced::Event::Window(window::Event::FileDropped(path)) => {
                     Some(Message::FileDropped(path))
                 }
+                iced::Event::Window(ref other) => layout::file_drag(other).map(Message::FilesOver),
                 iced::Event::Keyboard(keyboard::Event::KeyPressed {
                     key,
                     physical_key,
@@ -2271,13 +2383,18 @@ impl App {
             || self.workspace.is_asking();
         let shell: Element<'_, Message> = responsive(move |size: Size| {
             kbutton::while_inert(inert, || {
-                let narrow = size.width < 760.0;
+                let narrow = size.width < layout::NARROW_WINDOW;
+                let width = layout::page_width(size.width);
                 let page = match self.page {
-                    Page::Home => self.home_page(narrow),
+                    Page::Home => self.home_page(narrow, width),
                     Page::Projects => self.ws_projects_page(t, narrow),
-                    Page::Transcript(id) => self.transcript_page(id),
-                    Page::Player(id) => self.player_page(id),
-                    Page::Review(_) => review_ui::view(&self.review, t).map(Message::Review),
+                    // the window's height bounds the view's, whatever the header takes of it
+                    Page::Transcript(id) => self.transcript_page(id, width),
+                    // the player keeps the whole window, less the title strip
+                    Page::Player(id) => {
+                        self.player_page(id, Size::new(size.width, size.height - titlebar_height()))
+                    }
+                    Page::Review(_) => review_ui::view(&self.review, t, width).map(Message::Review),
                 };
                 let content = page;
                 let divider = container(space::horizontal())
@@ -2381,6 +2498,10 @@ impl App {
                     .style(theme::scrim()),
             ));
         }
+        // not opaque: it only says what letting go will do, and the window still gets the drop
+        if self.dragging {
+            layers.push(self.drop_overlay());
+        }
         // invisible handles on the window edges so the borderless window can still be resized
         if !MAC && !self.maximized && !self.fullscreen {
             layers.push(resize_edges());
@@ -2399,7 +2520,34 @@ impl App {
         stack(layers).into()
     }
 
-    /// Top strip: drag area, (settings button on narrow windows) and the window buttons.
+    /// Over the whole window while files are dragged onto it.
+    fn drop_overlay(&self) -> Element<'_, Message> {
+        let t = self.chrome_tokens();
+        let label = if import_ui::is_open(&self.import) {
+            tr!("Drop a subtitle file to import it")
+        } else {
+            tr!("Drop videos or audio here")
+        };
+        let card = container(
+            i18n::column([
+                icons::icon(icons::DOWNLOAD, 30.0, t.accent),
+                text(label).size(18).font(semibold()).color(t.text).into(),
+            ])
+            .spacing(12)
+            .align_x(Alignment::Center),
+        )
+        .padding(28)
+        .style(theme::dialog(t));
+        container(center(card))
+            .padding(24)
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .style(theme::scrim())
+            .into()
+    }
+
+    /// Top strip: drag area, (settings button on narrow windows) and the window buttons. It isn't mirrored right to
+    /// left: it is the window's frame, and the window buttons stay where the system puts them.
     /// macOS: native traffic lights live in the reserved space on the left, so no buttons are drawn.
     /// The window's own frame and title strip: dark around the player whatever the app's theme is.
     fn chrome_tokens(&self) -> Tokens {
@@ -2412,7 +2560,7 @@ impl App {
 
     fn titlebar(&self, narrow: bool) -> Element<'_, Message> {
         let t = self.chrome_tokens();
-        let height = if MAC { 40.0 } else { 36.0 };
+        let height = titlebar_height();
         let drag = mouse_area(
             container(space::horizontal())
                 .width(Length::Fill)
@@ -2588,7 +2736,7 @@ impl App {
 
     // -------------------------------------------------------------- views: home
 
-    fn home_page(&self, narrow: bool) -> Element<'_, Message> {
+    fn home_page(&self, narrow: bool, width: f32) -> Element<'_, Message> {
         let t = self.tokens;
         let waiting = self
             .jobs
@@ -2651,7 +2799,7 @@ impl App {
                 .spacing(8)
                 .align_y(Alignment::Center)
             )
-            .padding([9, 14])
+            .padding([9, 16])
             .style(theme::outline_btn(t))
             .on_press(Message::AddFiles),
             start_button,
@@ -2724,8 +2872,9 @@ impl App {
         if self.jobs.is_empty() {
             page = page.push(self.empty_state());
         } else {
+            let stacked = layout::stack_result_buttons(width);
             for j in &self.jobs {
-                page = page.push(self.job_card(j));
+                page = page.push(self.job_card(j, stacked));
             }
         }
         if let Some(combinations) = self.ws_combinations(t) {
@@ -2735,9 +2884,12 @@ impl App {
         page = page.push(open_saved);
 
         scrollable(
-            container(page)
-                .padding(if narrow { 16 } else { 28 })
-                .max_width(980),
+            container(
+                container(page)
+                    .padding(if narrow { 16 } else { 28 })
+                    .max_width(layout::PAGE_WIDTH),
+            )
+            .center_x(Length::Fill),
         )
         .style(theme::scroll(t))
         .width(Length::Fill)
@@ -2845,7 +2997,8 @@ impl App {
         .into()
     }
 
-    fn job_card<'a>(&'a self, j: &'a Job) -> Element<'a, Message> {
+    /// `stacked`: the page is narrow, so a finished recording's buttons go under its summary.
+    fn job_card<'a>(&'a self, j: &'a Job, stacked: bool) -> Element<'a, Message> {
         let t = self.tokens;
         let id = j.id;
         let name = j.name();
@@ -2869,7 +3022,7 @@ impl App {
             JobState::Failed => (tr!("Failed").to_string(), t.bad),
         };
 
-        let mut head = row![
+        let mut head: Vec<Element<'a, Message>> = vec![
             container(icons::icon(
                 if is_audio_file(&j.path) {
                     icons::AUDIO
@@ -2877,26 +3030,35 @@ impl App {
                     icons::VIDEO
                 },
                 20.0,
-                t.accent
+                t.accent,
             ))
             .center_x(Length::Fixed(42.0))
             .center_y(Length::Fixed(42.0))
             .style(theme::rounded_fill(
                 theme::with_alpha(t.accent, 0.12),
-                theme::RADIUS_S
-            )),
+                theme::RADIUS_S,
+            ))
+            .into(),
+            // a long name without spaces is broken instead of running under the chip
             column![
-                text(name).size(15).font(semibold()).color(t.text),
-                text(meta).size(12).color(t.muted)
+                text(name)
+                    .size(15)
+                    .font(semibold())
+                    .color(t.text)
+                    .wrapping(Wrapping::WordOrGlyph),
+                text(meta)
+                    .size(12)
+                    .color(t.muted)
+                    .wrapping(Wrapping::WordOrGlyph)
             ]
             .spacing(2)
-            .width(Length::Fill),
+            .width(Length::Fill)
+            .into(),
             container(text(label).size(12).color(color))
                 .padding([4, 10])
-                .style(theme::chip(color)),
-        ]
-        .spacing(12)
-        .align_y(Alignment::Center);
+                .style(theme::chip(color))
+                .into(),
+        ];
 
         if matches!(j.state, JobState::Waiting | JobState::Failed) {
             let chevron = if j.expanded {
@@ -2904,7 +3066,7 @@ impl App {
             } else {
                 icons::CHEVRON_DOWN
             };
-            head = head.push(
+            head.push(
                 button(
                     row![
                         icons::icon(chevron, 14.0, t.text),
@@ -2915,14 +3077,15 @@ impl App {
                 )
                 .padding([6, 10])
                 .style(theme::ghost(t))
-                .on_press(Message::ToggleDetails(id)),
+                .on_press(Message::ToggleDetails(id))
+                .into(),
             );
         }
         if let Some(arrows) = self.ws_move_buttons(id, t) {
-            head = head.push(arrows);
+            head.push(arrows);
         }
         if self.running != Some(id) {
-            head = head.push(icons::tip(
+            head.push(icons::tip(
                 button(icons::icon(icons::X, 16.0, t.text))
                     .padding(8)
                     .style(theme::ghost(t))
@@ -2932,6 +3095,8 @@ impl App {
             ));
         }
 
+        // made in one go, so the whole line is mirrored right to left
+        let head = row(head).spacing(12).align_y(Alignment::Center);
         let mut body = column![head].spacing(12);
 
         match j.state {
@@ -2960,43 +3125,50 @@ impl App {
                         .len()
                 });
                 let count = j.transcript.as_ref().map_or(0, |tr| tr.utterances.len());
-                body = body.push(
-                    row![
-                        text(format!(
-                            "{}  -  {}",
-                            trn!(count, "{n} turn", "{n} turns"),
-                            trn!(speakers, "{n} speaker", "{n} speakers"),
-                        ))
-                        .size(13)
-                        .color(t.muted)
-                        .width(Length::Fill),
-                        button(
-                            row![
-                                icons::icon(icons::FOLDER, 15.0, t.text),
-                                text(tr!("Open folder")).size(13)
-                            ]
-                            .spacing(6)
-                            .align_y(Alignment::Center)
-                        )
-                        .padding([7, 12])
-                        .style(theme::outline_btn(t))
-                        .on_press(Message::OpenFolder(id)),
-                        button(
-                            row![
-                                icons::icon(icons::FILE_TEXT, 15.0, t.text),
-                                text(tr!("View transcript")).size(13)
-                            ]
-                            .spacing(6)
-                            .align_y(Alignment::Center)
-                        )
-                        .padding([7, 12])
-                        .style(theme::outline_btn(t))
-                        .on_press(Message::OpenJob(id)),
-                        self.play_button(j),
-                    ]
-                    .spacing(8)
-                    .align_y(Alignment::Center),
-                );
+                let summary = text(format!(
+                    "{}  -  {}",
+                    trn!(count, "{n} turn", "{n} turns"),
+                    trn!(speakers, "{n} speaker", "{n} speakers"),
+                ))
+                .size(13)
+                .color(t.muted);
+                let buttons: Vec<Element<'a, Message>> = vec![
+                    button(
+                        row![
+                            icons::icon(icons::FOLDER, 15.0, t.text),
+                            text(tr!("Open folder")).size(13)
+                        ]
+                        .spacing(6)
+                        .align_y(Alignment::Center),
+                    )
+                    .padding([7, 12])
+                    .style(theme::outline_btn(t))
+                    .on_press(Message::OpenFolder(id))
+                    .into(),
+                    button(
+                        row![
+                            icons::icon(icons::FILE_TEXT, 15.0, t.text),
+                            text(tr!("View transcript")).size(13)
+                        ]
+                        .spacing(6)
+                        .align_y(Alignment::Center),
+                    )
+                    .padding([7, 12])
+                    .style(theme::outline_btn(t))
+                    .on_press(Message::OpenJob(id))
+                    .into(),
+                    self.play_button(j),
+                ];
+                body = body.push(if stacked {
+                    Element::from(
+                        column![summary, layout::flow(buttons, 8.0, Length::Shrink)].spacing(8),
+                    )
+                } else {
+                    let mut line: Vec<Element<'a, Message>> =
+                        vec![summary.width(Length::Fill).into()];
+                    line.extend(buttons);
+                    row(line).spacing(8).align_y(Alignment::Center).into()
+                });
             }
             JobState::Waiting => {}
         }
@@ -3196,11 +3368,7 @@ impl App {
                 );
             }
         }
-        let stepper = row(items)
-            .spacing(8)
-            .align_y(Alignment::Center)
-            .wrap()
-            .vertical_spacing(8);
+        let stepper = layout::flow(items, 8.0, Length::Shrink);
 
         let elapsed = j.started.map(|s| s.elapsed().as_secs()).unwrap_or(0);
         let eta = (j.progress > 0.04 && j.progress < 1.0)
@@ -3211,40 +3379,67 @@ impl App {
         }
         let clock = self.epoch.elapsed().as_secs_f32();
 
-        let mut col = column![
-            stepper,
-            row![
-                text(tr!(
-                    "Step {0} of {1}  -  {2}",
-                    (j.step + 1).min(total),
-                    total,
-                    current
-                ))
-                .size(14)
+        let asking = self.confirm_cancel == Some(j.id);
+        let mut status: Vec<Element<'a, Message>> = vec![
+            text(tr!(
+                "Step {0} of {1}  -  {2}",
+                (j.step + 1).min(total),
+                total,
+                current
+            ))
+            .size(14)
+            .font(semibold())
+            .color(t.text)
+            .width(Length::Fill)
+            .into(),
+            text(jobs::percent_text(j.shown_progress))
+                .size(16)
                 .font(semibold())
-                .color(t.text)
-                .width(Length::Fill),
-                text(jobs::percent_text(j.shown_progress))
-                    .size(16)
-                    .font(semibold())
-                    .color(t.accent),
+                .color(t.accent)
+                .into(),
+        ];
+        if !asking {
+            status.push(
                 button(
                     row![
                         icons::icon(icons::X, 13.0, t.text),
                         text(tr!("Cancel")).size(13)
                     ]
                     .spacing(6)
-                    .align_y(Alignment::Center)
+                    .align_y(Alignment::Center),
                 )
                 .padding([6, 12])
                 .style(theme::outline_btn(t))
-                .on_press(Message::Cancel(j.id)),
-            ]
-            .spacing(10)
-            .align_y(Alignment::Center),
+                .on_press(Message::AskCancel(j.id))
+                .into(),
+            );
+        }
+        let mut col = column![
+            stepper,
+            row(status).spacing(10).align_y(Alignment::Center),
             progress::bar(j.shown_progress, clock, 10.0, t),
         ]
         .spacing(10);
+        if asking {
+            col = col.push(
+                row![
+                    text(tr!("Cancel this transcription?"))
+                        .size(13)
+                        .color(t.warn)
+                        .width(Length::Fill),
+                    button(text(tr!("Cancel transcription")).size(13))
+                        .padding([6, 12])
+                        .style(theme::primary(t))
+                        .on_press(Message::Cancel(j.id)),
+                    button(text(tr!("Keep")).size(13))
+                        .padding([6, 12])
+                        .style(theme::outline_btn(t))
+                        .on_press(Message::KeepRunning),
+                ]
+                .spacing(8)
+                .align_y(Alignment::Center),
+            );
+        }
         let detail = if j.detail.is_empty() {
             tr!("Working...").to_string()
         } else {
@@ -3393,7 +3588,68 @@ impl App {
 
     // -------------------------------------------------------------- views: transcript
 
-    fn transcript_page(&self, id: u64) -> Element<'_, Message> {
+    /// Utterance `i`: who spoke and when, what they said, and a button to copy it.
+    fn transcript_row<'a>(&'a self, tr: &'a Transcript, i: usize) -> Element<'a, Message> {
+        let t = self.tokens;
+        let u = &tr.utterances[i];
+        let c = t.speaker(u.speaker);
+        let who = clean_separators(&tr.speaker_name(u.speaker));
+        let copied_here = matches!(self.copied, Some((CopyTarget::Row(r), _)) if r == i);
+        // the text: selectable (mouse drag, double-click a word, Ctrl+C)
+        let body: Element<'_, Message> = match self.rows.get(i) {
+            Some(content) => text_editor(content)
+                .on_action(move |a| Message::RowAction(i, a))
+                .size(14)
+                .padding(0)
+                .style(theme::selectable(t))
+                .into(),
+            None => text(clean_separators(&u.text))
+                .size(14)
+                .color(t.text)
+                .into(),
+        };
+        let copy = button(icons::icon(
+            if copied_here {
+                icons::CHECK
+            } else {
+                icons::COPY
+            },
+            15.0,
+            if copied_here { t.ok } else { t.muted },
+        ))
+        .padding([5, 7])
+        .style(theme::ghost(t))
+        .on_press(Message::CopyRow(i));
+        row![
+            column![
+                text(who).size(12).font(semibold()).color(c),
+                text(clock(u.start)).size(11).color(t.faint),
+            ]
+            .spacing(2)
+            .width(Length::Fixed(120.0)),
+            container(body).width(Length::Fill),
+            tooltip(
+                copy,
+                container(
+                    text(if copied_here {
+                        tr!("Copied")
+                    } else {
+                        tr!("Copy this line")
+                    })
+                    .size(12)
+                    .color(t.text)
+                )
+                .padding([4, 8])
+                .style(theme::toast(t)),
+                tooltip::Position::Left,
+            ),
+        ]
+        .spacing(14)
+        .padding([10, 0])
+        .into()
+    }
+
+    fn transcript_page(&self, id: u64, width: f32) -> Element<'_, Message> {
         let t = self.tokens;
         let Some(j) = self.job(id) else {
             return text(tr!("Transcript not found")).into();
@@ -3404,32 +3660,36 @@ impl App {
         let name = j.name();
         let copied_all = matches!(self.copied, Some((CopyTarget::All, _)));
 
-        let header = row![
-            icons::tip(
-                button(icons::icon(icons::ARROW_LEFT, 18.0, t.text))
-                    .padding(9)
-                    .style(theme::outline_btn(t))
-                    .on_press(Message::Back),
-                tr!("Back"),
-                t,
-            ),
-            column![
-                text(name).size(17).font(semibold()).color(t.text),
-                text(format!(
-                    "{}  -  {}  -  {}",
-                    clock(tr.audio_seconds),
-                    trn!(tr.utterances.len(), "{n} turn", "{n} turns"),
-                    if tr.refined {
-                        tr!("text cleaned up by AI")
-                    } else {
-                        tr!("text as heard")
-                    }
-                ))
-                .size(12)
-                .color(t.muted),
-            ]
-            .spacing(2)
-            .width(Length::Fill),
+        let back = icons::tip(
+            button(icons::icon(icons::ARROW_LEFT, 18.0, t.text))
+                .padding(9)
+                .style(theme::outline_btn(t))
+                .on_press(Message::Back),
+            tr!("Back"),
+            t,
+        );
+        let title = column![
+            text(name)
+                .size(17)
+                .font(semibold())
+                .color(t.text)
+                .wrapping(Wrapping::WordOrGlyph),
+            text(format!(
+                "{}  -  {}  -  {}",
+                clock(tr.audio_seconds),
+                trn!(tr.utterances.len(), "{n} turn", "{n} turns"),
+                if tr.refined {
+                    tr!("text cleaned up by AI")
+                } else {
+                    tr!("text as heard")
+                }
+            ))
+            .size(12)
+            .color(t.muted),
+        ]
+        .spacing(2)
+        .width(Length::Fill);
+        let actions: Vec<Element<'_, Message>> = vec![
             button(
                 row![
                     icons::icon(
@@ -3449,32 +3709,47 @@ impl App {
                     .size(13)
                 ]
                 .spacing(6)
-                .align_y(Alignment::Center)
+                .align_y(Alignment::Center),
             )
-            .padding([8, 12])
+            .padding([7, 12])
             .style(theme::outline_btn(t))
-            .on_press(Message::CopyText(id)),
+            .on_press(Message::CopyText(id))
+            .into(),
             button(
                 row![
                     icons::icon(icons::FOLDER, 15.0, t.text),
                     text(tr!("Open folder")).size(13)
                 ]
                 .spacing(6)
-                .align_y(Alignment::Center)
+                .align_y(Alignment::Center),
             )
-            .padding([8, 12])
+            .padding([7, 12])
             .style(theme::outline_btn(t))
-            .on_press(Message::OpenFolder(id)),
+            .on_press(Message::OpenFolder(id))
+            .into(),
             self.play_button(j),
-        ]
-        .spacing(10)
-        .align_y(Alignment::Center);
+        ];
+        // narrow: the buttons take a line of their own, so the file name keeps some room
+        let header: Element<'_, Message> = if layout::stack_transcript_header(width) {
+            column![
+                row![back, title].spacing(10).align_y(Alignment::Center),
+                layout::flow(actions, 10.0, Length::Shrink),
+            ]
+            .spacing(8)
+            .into()
+        } else {
+            let mut line = vec![back, title.into()];
+            line.extend(actions);
+            row(line).spacing(10).align_y(Alignment::Center).into()
+        };
 
-        // speaker names: edit, then save (the files are rewritten)
-        let mut name_items: Vec<Element<'_, Message>> = Vec::new();
+        // speaker names: edit, then save (the files are rewritten). All one wrapping line, so "Save names" follows
+        // the last name instead of being pushed out of the window.
+        let mut legend: Vec<Element<'_, Message>> =
+            vec![text(tr!("Speakers")).size(12).color(t.muted).into()];
         for (i, s) in tr.speakers.iter().enumerate() {
             let c = t.speaker(i);
-            name_items.push(
+            legend.push(
                 row![
                     container(text("").size(1))
                         .width(Length::Fixed(10.0))
@@ -3496,56 +3771,24 @@ impl App {
                 .into(),
             );
         }
-        let names = row(name_items)
-            .spacing(10)
-            .align_y(Alignment::Center)
-            .wrap();
-        let legend = row![
-            text(tr!("Speakers")).size(12).color(t.muted),
-            names,
+        legend.push(
             button(text(tr!("Save names")).size(12))
                 .padding([6, 10])
                 .style(theme::outline_btn(t))
-                .on_press(Message::SaveNames),
-            icons::info_tip(
-                tr!("Select text with the mouse, then Ctrl+C. The results are also saved as .txt, .srt, .vtt and .json \
+                .on_press(Message::SaveNames)
+                .into(),
+        );
+        legend.push(icons::info_tip(
+            tr!("Select text with the mouse, then Ctrl+C. The results are also saved as .txt, .srt, .vtt and .json \
                  files: Open folder shows them."),
-                t
-            ),
-        ]
-        .spacing(12)
-        .align_y(Alignment::Center);
+            t,
+        ));
+        let legend = layout::flow(legend, 10.0, Length::Shrink);
 
+        // Only the rows near the view are built; the others are space of the same height (see lazy_rows)
+        let list_width = width.min(layout::PAGE_WIDTH) - 2.0 * 20.0;
         let mut list = column![];
         for (i, u) in tr.utterances.iter().enumerate().take(self.shown) {
-            let c = t.speaker(u.speaker);
-            let who = clean_separators(&tr.speaker_name(u.speaker));
-            let copied_here = matches!(self.copied, Some((CopyTarget::Row(r), _)) if r == i);
-            // the text: selectable (mouse drag, double-click a word, Ctrl+C)
-            let body: Element<'_, Message> = match self.rows.get(i) {
-                Some(content) => text_editor(content)
-                    .on_action(move |a| Message::RowAction(i, a))
-                    .size(14)
-                    .padding(0)
-                    .style(theme::selectable(t))
-                    .into(),
-                None => text(clean_separators(&u.text))
-                    .size(14)
-                    .color(t.text)
-                    .into(),
-            };
-            let copy = button(icons::icon(
-                if copied_here {
-                    icons::CHECK
-                } else {
-                    icons::COPY
-                },
-                15.0,
-                if copied_here { t.ok } else { t.muted },
-            ))
-            .padding([5, 7])
-            .style(theme::ghost(t))
-            .on_press(Message::CopyRow(i));
             if i > 0 {
                 list = list.push(
                     container(space())
@@ -3554,33 +3797,19 @@ impl App {
                         .style(theme::rounded_fill(t.rule, 0.0)),
                 );
             }
+            let height = self.lazy.height(i, u.text.chars().count(), list_width);
+            let content: Element<'_, Message> = if self.lazy.builds(i, height) {
+                self.transcript_row(tr, i)
+            } else {
+                space().width(Length::Fill).height(height).into()
+            };
             list = list.push(
-                row![
-                    column![
-                        text(who).size(12).font(semibold()).color(c),
-                        text(clock(u.start)).size(11).color(t.faint),
-                    ]
-                    .spacing(2)
-                    .width(Length::Fixed(120.0)),
-                    container(body).width(Length::Fill),
-                    tooltip(
-                        copy,
-                        container(
-                            text(if copied_here {
-                                tr!("Copied")
-                            } else {
-                                tr!("Copy this line")
-                            })
-                            .size(12)
-                            .color(t.text)
-                        )
-                        .padding([4, 8])
-                        .style(theme::toast(t)),
-                        tooltip::Position::Left,
-                    ),
-                ]
-                .spacing(14)
-                .padding([10, 0]),
+                sensor(content)
+                    .key(self.lazy.generation())
+                    .anticipate(lazy_rows::AHEAD)
+                    .on_show(move |_| Message::RowNear(i))
+                    .on_resize(move |size| Message::RowMeasured(i, size.height))
+                    .on_hide(Message::RowFar(i)),
             );
         }
         if tr.utterances.len() > self.shown {
@@ -3699,7 +3928,7 @@ impl App {
         let again = target
             .zip(self.job(id).and_then(|j| j.paths.as_ref()))
             .is_some_and(|(c, paths)| paths.translation(c.0.code).is_file());
-        let mut r = row![
+        let mut items: Vec<Element<'a, Message>> = vec![
             combo_box(
                 &self.translate_box,
                 tr!("Translate to... (type to search)"),
@@ -3711,40 +3940,43 @@ impl App {
             .width(Length::Fixed(240.0))
             .on_close(Message::TranslateBoxClosed)
             .input_style(theme::input(t))
-            .menu_style(theme::search_menu(t)),
+            .menu_style(theme::search_menu(t))
+            .into(),
             self.translate_button(id, again, has_model, target.is_some()),
             button(text(tr!("Import subtitles")).size(13))
                 .padding([7, 12])
                 .style(theme::outline_btn(t))
-                .on_press(Message::OpenImport(id)),
+                .on_press(Message::OpenImport(id))
+                .into(),
             button(text(tr!("Export video")).size(13))
                 .padding([7, 12])
                 .style(theme::outline_btn(t))
-                .on_press(Message::ExportVideo(id)),
-        ]
-        .spacing(10)
-        .align_y(Alignment::Center);
+                .on_press(Message::ExportVideo(id))
+                .into(),
+        ];
         if self.reviewable.contains(&id) {
-            r = r.push(
+            items.push(
                 button(text(tr!("Review")).size(13))
                     .padding([7, 12])
                     .style(theme::outline_btn(t))
-                    .on_press(Message::Go(Page::Review(id))),
+                    .on_press(Message::Go(Page::Review(id)))
+                    .into(),
             );
         }
         if !has_model {
-            r = r.push(
+            items.push(
                 text(tr!(
                     "Translating needs its AI model: download it in Settings."
                 ))
                 .size(12)
-                .color(t.muted),
+                .color(t.muted)
+                .into(),
             );
         }
         if let Some(switch) = self.language_switch() {
-            r = r.push(switch);
+            items.push(switch);
         }
-        r.wrap().vertical_spacing(10).into()
+        layout::flow(items, 10.0, Length::Shrink)
     }
 
     // -------------------------------------------------------------- views: settings popup
@@ -4759,6 +4991,61 @@ mod tests {
         let _ = std::fs::remove_file(&blocker);
         assert_eq!(app.notices.len(), before + 1);
         assert!(app.notices.last().is_some_and(|n| n.expires.is_none()));
+    }
+
+    #[test]
+    fn cancelling_a_transcription_asks_first() {
+        // a real Cancel is never sent for the running job: it sets the process-wide flag the job tests read
+        let (mut app, _) = App::new();
+        app.jobs.push(Job::new(1, "a.mp4".into(), 1));
+        app.running = Some(1);
+
+        // only the job that is running can be asked about
+        let _ = app.update(Message::AskCancel(2));
+        assert_eq!(app.confirm_cancel, None);
+        let _ = app.update(Message::AskCancel(1));
+        assert_eq!(app.confirm_cancel, Some(1));
+        assert!(!app.jobs[0].cancelled);
+        let _ = app.update(Message::KeepRunning);
+        assert_eq!(app.confirm_cancel, None);
+        assert!(!app.jobs[0].cancelled);
+
+        // the job ended while the question was up: "yes" only closes it
+        let _ = app.update(Message::AskCancel(1));
+        app.running = None;
+        let _ = app.update(Message::Cancel(1));
+        assert_eq!(app.confirm_cancel, None);
+        assert!(!app.jobs[0].cancelled);
+    }
+
+    #[test]
+    fn saved_speaker_names_are_confirmed_briefly() {
+        let (mut app, _) = App::new();
+        let dir = std::env::temp_dir().join(format!("vipr-main-saved-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut job = Job::new(1, "a.mp4".into(), 1);
+        job.state = JobState::Done;
+        job.transcript = Some(
+            serde_json::from_value(serde_json::json!({
+                "version": 1, "source": "a.mp4", "language": "en", "audio_seconds": 1.0,
+                "speakers": [{"id": 0, "name": "Speaker 1"}],
+                "utterances": []
+            }))
+            .unwrap(),
+        );
+        job.paths = Some(ProjectPaths::new(&dir, "a"));
+        app.jobs.push(job);
+        app.page = Page::Transcript(1);
+        app.name_edits = vec!["Sam".into()];
+        let before = app.notices.len();
+
+        let _ = app.update(Message::SaveNames);
+
+        saver::wait();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(app.notices.len(), before + 1);
+        // it goes away by itself, unlike a problem
+        assert!(app.notices.last().is_some_and(|n| n.expires.is_some()));
     }
 
     #[test]

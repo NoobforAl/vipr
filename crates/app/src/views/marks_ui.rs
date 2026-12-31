@@ -15,7 +15,6 @@ use engine::diff::DiffKind;
 use engine::history::{Entry, Kind as Change, Undo};
 use engine::lang::clean_separators;
 use engine::marks::{Mark, MarkKind, MarkStore};
-use iced::alignment::Horizontal;
 use iced::futures::channel::oneshot;
 use iced::keyboard::{Key, Modifiers};
 use iced::widget::scrollable::{AbsoluteOffset, Direction, Scrollbar};
@@ -592,6 +591,17 @@ pub fn frame(state: &mut State, at: Instant) -> Task<Msg> {
     )
 }
 
+/// Puts the list back where it was, after the page rebuilt it at the top.
+pub fn restore_scroll(state: &State) -> Task<Msg> {
+    iced::widget::operation::scroll_to(
+        Id::new(TIMELINE),
+        AbsoluteOffset {
+            x: None,
+            y: Some(state.offset),
+        },
+    )
+}
+
 /// How lit line `index` is, 0 to 1.
 fn glow(state: &State, index: usize) -> f32 {
     match (state.lit, state.unlit) {
@@ -604,13 +614,15 @@ fn glow(state: &State, index: usize) -> f32 {
 // ------------------------------------------------------------------------- view
 
 /// `at` is where playback is now, `None` when nothing is playing, for the add buttons. `cues` are
-/// the lines of the track on screen and `current` the one showing.
+/// the lines of the track on screen and `current` the one showing. `under` the video, in a narrow window, the panel
+/// is as wide as the window instead of its usual width beside it.
 pub fn view<'a>(
     state: &'a State,
     tokens: Tokens,
     at: Option<Position>,
     cues: &'a [SubCue],
     current: Option<usize>,
+    under: bool,
 ) -> Element<'a, Msg> {
     let t = tokens;
     let add = |icon: &'static str, label: &'static str, kind: MarkKind| {
@@ -742,7 +754,11 @@ pub fn view<'a>(
     };
     container(column![head, body].spacing(8))
         .padding(10)
-        .width(Length::Fixed(PANEL_WIDTH))
+        .width(if under {
+            Length::Fill
+        } else {
+            Length::Fixed(PANEL_WIDTH)
+        })
         .height(Length::Fill)
         .style(theme::panel(t))
         .into()
@@ -750,12 +766,7 @@ pub fn view<'a>(
 
 /// A line of the panel's header buttons, carrying on onto another when it runs out of room.
 fn actions<'a>(buttons: Vec<Element<'a, Msg>>) -> Element<'a, Msg> {
-    let side = if crate::i18n::rtl() {
-        Horizontal::Right
-    } else {
-        Horizontal::Left
-    };
-    row(buttons).spacing(4).wrap().align_x(side).into()
+    crate::layout::flow(buttons, 4.0, Length::Shrink)
 }
 
 fn gap_row<'a>(state: &State, cues: &[SubCue], prev: Option<usize>, t: Tokens) -> Element<'a, Msg> {

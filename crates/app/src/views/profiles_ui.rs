@@ -362,14 +362,9 @@ pub fn view<'a>(state: &'a State, settings: &'a Settings, tokens: Tokens) -> Ele
     .padding([7, 12])
     .style(theme::outline_btn(t))
     .on_press(Msg::New);
-    body = body.push(
-        row(tabs)
-            .push(new)
-            .spacing(8)
-            .align_y(Alignment::Center)
-            .wrap()
-            .vertical_spacing(8),
-    );
+    let mut tabs: Vec<Element<'_, Msg>> = tabs.collect();
+    tabs.push(new.into());
+    body = body.push(crate::layout::flow(tabs, 8.0, Length::Shrink));
 
     if state.selected.is_some() {
         body = body.push(editor(state, t));

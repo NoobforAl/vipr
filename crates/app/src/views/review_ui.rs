@@ -833,7 +833,8 @@ fn ai_label(ai: &AiPick) -> &'static str {
     }
 }
 
-pub fn view(state: &State, t: Tokens) -> Element<'_, Msg> {
+/// `width` is how wide the page is.
+pub fn view(state: &State, t: Tokens, width: f32) -> Element<'_, Msg> {
     let message = |line: String, color: Color| -> Element<'_, Msg> {
         column![
             back_button(t),
@@ -847,7 +848,7 @@ pub fn view(state: &State, t: Tokens) -> Element<'_, Msg> {
     match (&state.load, &state.table) {
         (Load::Ready, Some(table)) => column![
             row![back_button(t)].padding([10, 16]),
-            table_view(state, table, t)
+            table_view(state, table, t, width)
         ]
         .width(Length::Fill)
         .height(Length::Fill)
@@ -873,7 +874,7 @@ fn back_button<'a>(t: Tokens) -> Element<'a, Msg> {
     .into()
 }
 
-fn table_view<'a>(state: &'a State, table: &'a Table, t: Tokens) -> Element<'a, Msg> {
+fn table_view<'a>(state: &'a State, table: &'a Table, t: Tokens, width: f32) -> Element<'a, Msg> {
     let a_label = source_label(&table.file.a);
     let b_label = source_label(&table.file.b);
     let undecided = table.undecided();
@@ -885,7 +886,7 @@ fn table_view<'a>(state: &'a State, table: &'a Table, t: Tokens) -> Element<'a, 
             .on_press(Msg::SetFilter(filter))
     };
     // collected first, so the whole header is mirrored in a right to left interface
-    let mut head: Vec<Element<'a, Msg>> = vec![
+    let title: Vec<Element<'a, Msg>> = vec![
         text(tr!("Review"))
             .size(22)
             .font(semibold())
@@ -895,20 +896,21 @@ fn table_view<'a>(state: &'a State, table: &'a Table, t: Tokens) -> Element<'a, 
             .size(13)
             .color(t.muted)
             .into(),
-        space::horizontal().into(),
+    ];
+    let mut tools: Vec<Element<'a, Msg>> = vec![
         seg(tr!("All"), Filter::All).into(),
         seg(tr!("Different"), Filter::Differ).into(),
         seg(tr!("Undecided"), Filter::Undecided).into(),
     ];
     if undecided > 0 {
-        head.push(
+        tools.push(
             button(text(tr!("Use A for undecided")).size(13))
                 .padding([6, 12])
                 .style(theme::outline_btn(t))
                 .on_press(Msg::AskFill(Side::A))
                 .into(),
         );
-        head.push(
+        tools.push(
             button(text(tr!("Use B for undecided")).size(13))
                 .padding([6, 12])
                 .style(theme::outline_btn(t))
@@ -916,7 +918,20 @@ fn table_view<'a>(state: &'a State, table: &'a Table, t: Tokens) -> Element<'a, 
                 .into(),
         );
     }
-    let head = row(head).spacing(10).align_y(Alignment::Center);
+    let stacked = crate::layout::stack_review_header(width);
+    let head: Element<'a, Msg> = if stacked {
+        column![
+            row(title).spacing(10).align_y(Alignment::Center),
+            crate::layout::flow(tools, 10.0, Length::Shrink),
+        ]
+        .spacing(8)
+        .into()
+    } else {
+        let mut line = title;
+        line.push(space::horizontal().into());
+        line.extend(tools);
+        row(line).spacing(10).align_y(Alignment::Center).into()
+    };
     let confirm = state
         .confirm_fill
         .filter(|_| undecided > 0)
@@ -932,36 +947,50 @@ fn table_view<'a>(state: &'a State, table: &'a Table, t: Tokens) -> Element<'a, 
         rows = rows.push(text(tr!("No rows here.")).size(13).color(t.muted));
     }
 
-    let pager = row![
+    let turns: Vec<Element<'a, Msg>> = vec![
         button(text(tr!("Previous")).size(13))
             .padding([6, 12])
             .style(theme::outline_btn(t))
-            .on_press_maybe((table.page > 0).then_some(Msg::PrevPage)),
+            .on_press_maybe((table.page > 0).then_some(Msg::PrevPage))
+            .into(),
         text(tr!("Page {0} of {1}", table.page + 1, table.page_count()))
             .size(13)
-            .color(t.muted),
+            .color(t.muted)
+            .into(),
         button(text(tr!("Next")).size(13))
             .padding([6, 12])
             .style(theme::outline_btn(t))
-            .on_press_maybe((table.page + 1 < table.page_count()).then_some(Msg::NextPage)),
-        space::horizontal(),
-        status_view(state, undecided, t),
-        button(
-            row![
-                icons::icon(icons::DOWNLOAD, 15.0, t.on_accent),
-                text(tr!("Save reviewed files")).size(13)
-            ]
-            .spacing(6)
-            .align_y(Alignment::Center),
-        )
-        .padding([8, 12])
-        .style(theme::primary(t))
-        .on_press(Msg::Save),
-    ]
-    .spacing(10)
-    .align_y(Alignment::Center);
+            .on_press_maybe((table.page + 1 < table.page_count()).then_some(Msg::NextPage))
+            .into(),
+    ];
+    let save = button(
+        row![
+            icons::icon(icons::DOWNLOAD, 15.0, t.on_accent),
+            text(tr!("Save reviewed files")).size(13)
+        ]
+        .spacing(6)
+        .align_y(Alignment::Center),
+    )
+    .padding([8, 12])
+    .style(theme::primary(t))
+    .on_press(Msg::Save);
+    let status = status_view(state, undecided, t);
+    let pager: Element<'a, Msg> = if stacked {
+        column![
+            row(turns).spacing(10).align_y(Alignment::Center),
+            row![container(status).width(Length::Fill), save]
+                .spacing(10)
+                .align_y(Alignment::Center),
+        ]
+        .spacing(8)
+        .into()
+    } else {
+        let mut line = turns;
+        line.extend([space::horizontal().into(), status, save.into()]);
+        row(line).spacing(10).align_y(Alignment::Center).into()
+    };
 
-    let mut parts: Vec<Element<'a, Msg>> = vec![head.into()];
+    let mut parts: Vec<Element<'a, Msg>> = vec![head];
     parts.extend(confirm);
     parts.push(
         scrollable(rows)
@@ -970,7 +999,7 @@ fn table_view<'a>(state: &'a State, table: &'a Table, t: Tokens) -> Element<'a, 
             .style(theme::scroll(t))
             .into(),
     );
-    parts.push(pager.into());
+    parts.push(pager);
     column(parts)
         .spacing(12)
         .padding(iced::Padding::new(16.0).top(0.0))
