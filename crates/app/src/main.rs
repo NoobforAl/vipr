@@ -2402,11 +2402,15 @@ impl App {
                     .height(Length::Fill)
                     .style(theme::divider(t));
                 // the player keeps the whole window, as a media player does; its back button leaves
-                let body: Element<'_, Message> = if narrow || matches!(self.page, Page::Player(_)) {
-                    content
-                } else {
-                    row![self.sidebar(), divider, content].into()
-                };
+                // the page keeps its place in the row whether or not there is a sidebar: moving it would
+                // start its widgets over, losing how far it was scrolled and where the cursor was
+                let (side, edge): (Element<'_, Message>, Element<'_, Message>) =
+                    if narrow || matches!(self.page, Page::Player(_)) {
+                        (space().into(), space().into())
+                    } else {
+                        (self.sidebar(), divider.into())
+                    };
+                let body = row![side, edge, content];
                 column![self.titlebar(narrow), body].into()
             })
         })
@@ -3799,7 +3803,12 @@ impl App {
             }
             let height = self.lazy.height(i, u.text.chars().count(), list_width);
             let content: Element<'_, Message> = if self.lazy.builds(i, height) {
-                self.transcript_row(tr, i)
+                // measured by its own sensor, which also reports a row that has just moved out of reach:
+                // missing that height would leave the guess in its place, near the view again, forever
+                sensor(self.transcript_row(tr, i))
+                    .key(self.lazy.generation())
+                    .on_resize(move |size| Message::RowMeasured(i, size.height))
+                    .into()
             } else {
                 space().width(Length::Fill).height(height).into()
             };
@@ -3808,7 +3817,6 @@ impl App {
                     .key(self.lazy.generation())
                     .anticipate(lazy_rows::AHEAD)
                     .on_show(move |_| Message::RowNear(i))
-                    .on_resize(move |size| Message::RowMeasured(i, size.height))
                     .on_hide(Message::RowFar(i)),
             );
         }

@@ -65,11 +65,9 @@ impl LazyRows {
         self.active = Some(row);
     }
 
-    /// The row was laid out `height` tall. The size of the space standing in for a row is not its height.
+    /// Row `row` was laid out `height` tall. Only a built row says so, and it may have left the view since.
     pub fn measured(&mut self, row: usize, height: f32) {
-        if self.builds(row, height) {
-            self.heights.insert(row, height);
-        }
+        self.heights.insert(row, height);
     }
 
     /// How tall row `row` is, or is taken to be until it has been built once.
@@ -113,9 +111,9 @@ mod tests {
     fn a_measured_height_is_kept_once_the_row_is_gone() {
         let mut rows = LazyRows::default();
         let guess = rows.height(3, 80, 940.0);
-        // the space standing in for it is not a measurement
-        rows.measured(3, 999.0);
-        assert_eq!(rows.height(3, 80, 940.0), guess);
+        // shorter than guessed, it can be out of reach again before it has said so
+        rows.measured(3, 70.0);
+        assert_eq!(rows.height(3, 80, 940.0), 70.0);
         rows.came_near(3);
         rows.measured(3, 88.0);
         // on screen while the text changes: it would not report the same height a second time
