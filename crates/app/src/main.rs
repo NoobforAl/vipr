@@ -100,6 +100,36 @@ impl std::fmt::Display for LanguageChoiceUi {
     }
 }
 
+/// The languages that can be chosen as spoken in the recordings, by their own names.
+const SPOKEN: [(&str, &str); 14] = [
+    ("en", "English"),
+    ("fa", "فارسی"),
+    ("ar", "العربية"),
+    ("de", "Deutsch"),
+    ("es", "Español"),
+    ("fr", "Français"),
+    ("hi", "हिन्दी"),
+    ("it", "Italiano"),
+    ("ja", "日本語"),
+    ("ko", "한국어"),
+    ("pt", "Português"),
+    ("ru", "Русский"),
+    ("tr", "Türkçe"),
+    ("zh", "中文"),
+];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SpokenChoice(&'static str);
+
+impl std::fmt::Display for SpokenChoice {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match SPOKEN.iter().find(|(code, _)| *code == self.0) {
+            Some((_, name)) => f.write_str(name),
+            None => f.write_str(tr!("Detect automatically")),
+        }
+    }
+}
+
 /// Kinds of recording, for the prompts: (prompt file id, label).
 fn categories() -> [(&'static str, &'static str); 7] {
     [
@@ -523,6 +553,8 @@ enum Message {
     ResetOutput,
     ToggleCleanup(bool),
     SetSpeakers(usize),
+    /// Code of the language spoken in the recordings, or `auto`.
+    SetSpoken(&'static str),
     Pick(Role, Choice),
     Download(String),
     DownloadAllMissing,
@@ -1305,7 +1337,8 @@ impl App {
         let asr_language = self
             .entry(Role::Asr)
             .and_then(ModelEntry::only_language)
-            .map(str::to_string);
+            .map(str::to_string)
+            .or_else(|| self.settings.spoken_language.clone());
         let diar_models = self
             .model_path(Role::DiarSegmentation)
             .zip(self.model_path(Role::DiarEmbedding));
@@ -2054,6 +2087,12 @@ impl App {
             }
             Message::ToggleCleanup(on) => {
                 self.settings.cleanup = on;
+                self.save_settings();
+                Task::none()
+            }
+            Message::SetSpoken(code) => {
+                // English is the default, kept as "not set"
+                self.settings.spoken_language = (code != "en").then(|| code.to_string());
                 self.save_settings();
                 Task::none()
             }
@@ -4123,11 +4162,46 @@ impl App {
         ]
         .align_y(Alignment::Center)
         .spacing(12);
+        // a speech model made for one language settles it
+        let fixed = self.entry(Role::Asr).and_then(ModelEntry::only_language);
+        let chosen = fixed
+            .or(self.settings.spoken_language.as_deref())
+            .unwrap_or("en");
+        let choices: Vec<SpokenChoice> = std::iter::once(SpokenChoice("auto"))
+            .chain(SPOKEN.iter().map(|(code, _)| SpokenChoice(code)))
+            .collect();
+        let chosen = choices
+            .iter()
+            .copied()
+            .find(|c| c.0 == chosen)
+            .unwrap_or(SpokenChoice("en"));
+        let spoken_row = column![
+            row![
+                text(tr!("Spoken language"))
+                    .size(14)
+                    .color(t.text)
+                    .width(Length::Fill),
+                pick_list(choices, Some(chosen), |c| Message::SetSpoken(c.0))
+                    .text_size(13)
+                    .padding(8)
+                    .width(Length::Fixed(240.0))
+                    .style(theme::pick(t)),
+            ]
+            .align_y(Alignment::Center),
+            text(tr!(
+                "The language spoken in your recordings. Text cleanup works on English only."
+            ))
+            .size(12)
+            .color(t.muted),
+        ]
+        .spacing(4);
         let processing = section(
             t,
             icons::SLIDERS,
             tr!("Processing"),
-            column![speakers_row, cleanup_row].spacing(16).into(),
+            column![spoken_row, speakers_row, cleanup_row]
+                .spacing(16)
+                .into(),
         );
 
         let body = column![

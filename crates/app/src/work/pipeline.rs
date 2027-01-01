@@ -50,7 +50,8 @@ pub struct JobInput {
     pub about: About,
     pub num_speakers: usize,
     pub asr_model: PathBuf,
-    /// The language of a speech model made for one language; `None` leaves the worker's default (English).
+    /// The language spoken (a code or `auto`): the speech model's own if it is made for one, else the chosen one.
+    /// `None` leaves the worker's default (English).
     pub asr_language: Option<String>,
     pub vad_model: PathBuf,
     pub diar_models: Option<(PathBuf, PathBuf)>,
@@ -698,9 +699,12 @@ pub fn run(input: &JobInput, emit: &mut dyn FnMut(Event)) -> Result<(), String> 
         .diar_models
         .as_ref()
         .and_then(|_| find_worker("diar-worker"));
+    // the cleanup's instructions are for English: none for speech known to be in another language
+    let english = matches!(input.asr_language.as_deref(), None | Some("en" | "auto"));
     let llm_exe = input
         .llm_model
         .as_ref()
+        .filter(|_| english)
         .and_then(|_| find_worker("llm-worker"));
 
     // The steps of this run, and each step's share of the overall progress, after the times of a 5 hour recording on a
@@ -913,7 +917,13 @@ pub fn run(input: &JobInput, emit: &mut dyn FnMut(Event)) -> Result<(), String> 
     );
 
     // 3. AI cleanup (optional)
-    if let (Some(exe), Some(llm)) = (&llm_exe, &input.llm_model) {
+    if llm_exe.is_some() && transcript.language != "en" {
+        // only now known, when the language was told from the sound
+        emit(Event::Note(
+            tr!("Text cleanup works on English only, so it was skipped.").into(),
+        ));
+        step += 1;
+    } else if let (Some(exe), Some(llm)) = (&llm_exe, &input.llm_model) {
         emit(Event::Step(step));
         emit(Event::Detail(llm.loading_text()));
         let llm_in = dir.join(format!("{stem}.llm-in.json"));

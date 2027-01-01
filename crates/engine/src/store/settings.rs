@@ -19,6 +19,9 @@ pub struct Settings {
     /// `"system"`, `"light"` or `"dark"`.
     #[serde(default = "default_theme")]
     pub theme: String,
+    /// The language spoken in the recordings: a code, or `auto` to tell it from the sound. `None` = English.
+    #[serde(default)]
+    pub spoken_language: Option<String>,
     /// Run the LLM cleanup step when its model and worker are available.
     #[serde(default = "yes")]
     pub cleanup: bool,
@@ -89,6 +92,7 @@ impl Default for Settings {
         Settings {
             models: BTreeMap::new(),
             output_dir: None,
+            spoken_language: None,
             theme: default_theme(),
             cleanup: true,
             num_speakers: 0,

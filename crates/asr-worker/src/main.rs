@@ -13,6 +13,7 @@
 //!   {"event":"done","output":"...","segments":200,"audio_seconds":..,"elapsed_seconds":..,"realtime_factor":..}
 //!   {"event":"error","message":"..."}            followed by exit code 1
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -37,6 +38,7 @@ struct Args {
     /// Where to write the result JSON
     #[arg(long)]
     out: PathBuf,
+    /// The language spoken, or `auto` to tell it from the sound (each stretch of speech on its own)
     #[arg(long, default_value = "en")]
     language: String,
     /// Glossary file: names / jargon, one per line or comma separated, `#` comments
@@ -53,6 +55,25 @@ struct Args {
     cpu: bool,
     #[arg(long, default_value_t = 4)]
     threads: i32,
+}
+
+/// The language spoken for the longest, of `heard` (language, seconds); English when nothing was heard.
+fn mostly(heard: &BTreeMap<&'static str, f64>) -> &'static str {
+    heard
+        .iter()
+        .max_by(|a, b| a.1.total_cmp(b.1))
+        .map_or("en", |(language, _)| language)
+}
+
+/// Note the language whisper took the last stretch for, `seconds` long.
+fn note_language(
+    heard: &mut BTreeMap<&'static str, f64>,
+    state: &whisper_rs::WhisperState,
+    seconds: f64,
+) {
+    if let Some(language) = whisper_rs::get_lang_str(state.full_lang_id_from_state()) {
+        *heard.entry(language).or_default() += seconds;
+    }
 }
 
 #[derive(Serialize)]
@@ -233,6 +254,8 @@ fn run(args: &Args) -> Result<()> {
     };
 
     let mut segments: Vec<Segment> = Vec::new();
+    let detect = args.language == "auto";
+    let mut heard = BTreeMap::new();
 
     if let Some(vad_model) = &args.vad {
         // whisper.cpp only applies its VAD inside whisper_full(), not with a state, so we run the
@@ -276,6 +299,9 @@ fn run(args: &Args) -> Result<()> {
             state
                 .full(build_params(false), &samples[from..to])
                 .context("transcription failed")?;
+            if detect {
+                note_language(&mut heard, &state, ce - cs);
+            }
             collect_segments(&state, *cs, &mut segments);
             event(json!({"event": "progress", "percent": (i + 1) * 100 / total}));
         }
@@ -283,13 +309,16 @@ fn run(args: &Args) -> Result<()> {
         state
             .full(build_params(true), &samples)
             .context("transcription failed")?;
+        if detect {
+            note_language(&mut heard, &state, audio_seconds);
+        }
         collect_segments(&state, 0.0, &mut segments);
     }
 
     let elapsed = started.elapsed().as_secs_f64();
     let result = json!({
         "model": args.model.file_name().map(|n| n.to_string_lossy().into_owned()),
-        "language": args.language,
+        "language": if detect { mostly(&heard) } else { args.language.as_str() },
         "audio_seconds": audio_seconds,
         "elapsed_seconds": elapsed,
         "segments": segments,
@@ -309,4 +338,16 @@ fn run(args: &Args) -> Result<()> {
         "realtime_factor": audio_seconds / elapsed.max(1e-9),
     }));
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_language_of_a_recording_is_the_one_spoken_longest() {
+        let heard = BTreeMap::from([("en", 20.0), ("fa", 45.0), ("de", 3.0)]);
+        assert_eq!(mostly(&heard), "fa");
+        assert_eq!(mostly(&BTreeMap::new()), "en");
+    }
 }

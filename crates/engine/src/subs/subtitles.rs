@@ -28,7 +28,8 @@ pub struct SubtitleOptions {
     pub max_duration: f64,
     /// Reading speed limit; cues that are too fast are lengthened when there is room.
     pub max_cps: f64,
-    /// Silence longer than this always ends a cue.
+    /// Silence longer than this ends a cue, unless that would leave only a few words of a sentence on their own (see
+    /// [`LONG_PAUSE`]).
     pub max_gap: f64,
     pub speaker_style: SpeakerStyle,
 }
@@ -46,6 +47,11 @@ impl Default for SubtitleOptions {
         }
     }
 }
+
+/// Silence longer than this always ends a cue. Shorter ones may be the speech model's word times being off.
+const LONG_PAUSE: f64 = 2.0;
+/// Fewer characters than this are not left alone at the end of a sentence.
+const ORPHAN: usize = 14;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Cue {
@@ -316,6 +322,7 @@ pub fn build_cues(t: &Transcript, opts: &SubtitleOptions) -> Vec<Cue> {
             let start = words[i].start;
             let mut end = words[i].end;
             let mut taken = 0;
+            let mut full = false;
             while i + taken < words.len() {
                 let w = &words[i + taken];
                 let add = if taken == 0 {
@@ -325,17 +332,44 @@ pub fn build_cues(t: &Transcript, opts: &SubtitleOptions) -> Vec<Cue> {
                 };
                 let too_long = display_width(&text) + display_width(&add) > line_budget;
                 let too_slow = taken > 0 && w.end - start > opts.max_duration;
-                let gap = taken > 0 && w.start - end > opts.max_gap;
+                let pause = w.start - end;
+                let gap = taken > 0
+                    && pause > opts.max_gap
+                    && (pause > LONG_PAUSE
+                        || ends_sentence(&words[i + taken - 1].text)
+                        || display_width(&text) >= opts.max_chars_per_line / 2);
                 // after a sentence end, start a fresh cue once there is enough text to read
                 let sentence_break = taken > 0
                     && ends_sentence(&words[i + taken - 1].text)
                     && display_width(&text) >= opts.max_chars_per_line / 2;
                 if taken > 0 && (too_long || too_slow || gap || sentence_break) {
+                    full = too_long || too_slow;
                     break;
                 }
                 text.push_str(&add);
                 end = w.end.max(end);
                 taken += 1;
+            }
+            // the cue is full and only a word or so of the sentence is left: hand some words over to keep it company
+            if full && !ends_sentence(&words[i + taken - 1].text) {
+                let mut rest = 0;
+                for w in &words[i + taken..] {
+                    rest += display_width(&w.text) + 1;
+                    if ends_sentence(&w.text) || rest > ORPHAN {
+                        break;
+                    }
+                }
+                while rest <= ORPHAN && taken > 1 {
+                    let last = &words[i + taken - 1].text;
+                    let shorter = text.len() - last.len() - 1;
+                    if display_width(&text[..shorter]) < opts.max_chars_per_line / 2 {
+                        break;
+                    }
+                    rest += display_width(last) + 1;
+                    text.truncate(shorter);
+                    taken -= 1;
+                    end = words[i..i + taken].iter().fold(start, |e, w| w.end.max(e));
+                }
             }
             i += taken.max(1);
             cues.push(Cue {
@@ -751,5 +785,49 @@ mod tests {
         assert!(to_vtt(&marked).contains("\u{200F}دنیا"));
         assert!(!to_srt(&cues).contains('\u{200F}'));
         assert_eq!(mark_rtl(&cues, "de"), cues);
+    }
+
+    /// One speaker's words with the given start times, each a quarter of a second long.
+    fn spoken(words: &[(&str, f64)]) -> Vec<String> {
+        let words: Vec<_> = words
+            .iter()
+            .map(|(w, at)| serde_json::json!({"text": w, "start": at, "end": at + 0.25}))
+            .collect();
+        let raw: Vec<&str> = words.iter().filter_map(|w| w["text"].as_str()).collect();
+        let t: Transcript = serde_json::from_value(serde_json::json!({
+            "version": 1, "source": "a.wav", "language": "en", "audio_seconds": 60.0, "asr_model": "m",
+            "speakers": [{"id": 0, "name": "Speaker 1"}],
+            "utterances": [{"id": 0, "start": 0.0, "end": 60.0, "speaker": 0, "raw_text": raw.join(" "),
+                "text": raw.join(" "), "words": words}],
+            "refined": false
+        }))
+        .unwrap();
+        build_cues(&t, &SubtitleOptions::default())
+            .iter()
+            .map(|c| c.text.replace('\n', " "))
+            .collect()
+    }
+
+    #[test]
+    fn a_short_pause_does_not_strand_a_few_words_and_a_long_one_still_splits() {
+        let words = [("That", 0.0), ("is", 0.3), ("great", 0.6), ("news.", 2.0)];
+        assert_eq!(spoken(&words), ["That is great news."]);
+        let words = [("That", 0.0), ("is", 0.3), ("great", 0.6), ("news.", 3.5)];
+        assert_eq!(spoken(&words), ["That is great", "news."]);
+    }
+
+    #[test]
+    fn a_full_cue_does_not_leave_one_word_of_the_sentence_behind() {
+        let text =
+            "the graphics card is working and the subtitles are all shown in the very right place.";
+        let words: Vec<(&str, f64)> = text
+            .split(' ')
+            .enumerate()
+            .map(|(i, w)| (w, i as f64 * 0.3))
+            .collect();
+        let cues = spoken(&words);
+        assert_eq!(cues.join(" "), text);
+        let last = cues.last().unwrap();
+        assert!(last.len() > ORPHAN, "{cues:?}");
     }
 }
