@@ -34,7 +34,7 @@ jobs:
         with:
           components: rustfmt
 
-      - uses: astral-sh/setup-uv@v10
+      - uses: astral-sh/setup-uv@v10.4.2
 
       - name: rustfmt
         run: cargo fmt --all -- --check
@@ -60,7 +60,7 @@ jobs:
         with:
           components: clippy
 
-      - uses: astral-sh/setup-uv@v10
+      - uses: astral-sh/setup-uv@v10.4.2
 
       # whisper-rs / llama-cpp-2 need libclang 18 for bindgen; .cargo/config.toml points at this copy
       - name: Build tools (libclang 18)
