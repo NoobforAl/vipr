@@ -423,7 +423,8 @@ mod tests {
                 if p.is_dir() {
                     stack.push(p);
                 } else if p.extension().is_some_and(|x| x == "rs") {
-                    let src = std::fs::read_to_string(&p).unwrap();
+                    // a Windows checkout may have CRLF line endings, which the split below does not expect
+                    let src = std::fs::read_to_string(&p).unwrap().replace("\r\n", "\n");
                     // only the test module is left out: a `#[cfg(test)]` helper higher up must not hide the code after it
                     let src = src.split("\n#[cfg(test)]\nmod ").next().unwrap_or("");
                     for c in simple_regex::captures(&one, src) {
