@@ -309,8 +309,8 @@ mod tests {
     #[test]
     fn no_items_means_no_calls() {
         let (result, calls, _) = run(&[], 12, |_, _| None);
-        assert!(result.unwrap().is_empty());
-        assert!(calls.is_empty());
+        assert_eq!(result.unwrap(), [] as [u32; 0]);
+        assert_eq!(calls, [] as [(std::vec::Vec<u32>, bool); 0]);
         // a zero chunk size can't loop forever
         assert_eq!(run(&[1], 0, |_, _| None).0.unwrap(), [2]);
     }
@@ -363,7 +363,7 @@ mod tests {
         let (result, calls, done) = run(&[1, 2, 3, 4], 4, |_, _| Some(anyhow!("gpu lost")));
         assert_eq!(result.unwrap_err().to_string(), "gpu lost");
         assert_eq!(calls.len(), MAX_HARD_ERRORS);
-        assert!(done.is_empty());
+        assert_eq!(done, [] as [usize; 0]);
     }
 
     #[test]

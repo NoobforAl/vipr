@@ -18,8 +18,7 @@ fn main() {
         };
         let vram = g
             .vram_mb
-            .map(|m| format!("{m} MiB"))
-            .unwrap_or_else(|| "VRAM unknown".into());
+            .map_or_else(|| "VRAM unknown".into(), |m| format!("{m} MiB"));
         println!(
             "{mark} [{i}] {} | {:?} | {vram}{} | via {:?}",
             g.name,

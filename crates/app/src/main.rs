@@ -15,6 +15,8 @@ mod views;
 mod work;
 
 // The folders only organise the files; every module is still reached as `crate::<module>`.
+use std::cmp::Ordering;
+use std::fmt::Write as _;
 use ui::{fade, i18n, icons, kbutton, layout, progress, theme};
 use views::{
     cloud_ui, export_ui, import_ui, lazy_rows, marks_ui, profiles_ui, review_ui, workspace_ui,
@@ -161,7 +163,7 @@ const KNOWN_EXTENSIONS: &[&str] = &[
 fn has_media_extension(path: &std::path::Path) -> bool {
     path.extension()
         .and_then(|e| e.to_str())
-        .map(|e| e.to_lowercase())
+        .map(str::to_lowercase)
         .is_some_and(|e| {
             MEDIA_EXTENSIONS.contains(&e.as_str()) || KNOWN_EXTENSIONS.contains(&e.as_str())
         })
@@ -401,8 +403,7 @@ impl Job {
 /// A path's last part, cleaned for the text layout.
 fn file_name(path: &std::path::Path) -> String {
     path.file_name()
-        .map(|n| clean_separators(&n.to_string_lossy()))
-        .unwrap_or_default()
+        .map_or_default(|n| clean_separators(&n.to_string_lossy()))
 }
 
 /// A message from a feature module, shown on every page.
@@ -495,7 +496,7 @@ enum Message {
     AddFiles,
     /// A file dropped on the window: for the import dialog while it is open, else for the queue.
     FileDropped(PathBuf),
-    /// Files from the picker, drag and drop (or MT_PRELOAD): they are checked before they are added.
+    /// Files from the picker, drag and drop (or `MT_PRELOAD`): they are checked before they are added.
     FilesPicked(Vec<PathBuf>),
     FilesChecked(Vec<(PathBuf, engine::audio::Probe)>),
     DismissNotice,
@@ -730,15 +731,12 @@ impl App {
         app.recompute_tokens();
         app.ws_init();
         // dev helper: MT_PRELOAD="a.mp4;b.mp4" queues files at start-up
-        let preload: Vec<PathBuf> = std::env::var("MT_PRELOAD")
-            .ok()
-            .map(|v| {
-                v.split(';')
-                    .filter(|p| !p.is_empty())
-                    .map(PathBuf::from)
-                    .collect()
-            })
-            .unwrap_or_default();
+        let preload: Vec<PathBuf> = std::env::var("MT_PRELOAD").ok().map_or_default(|v| {
+            v.split(';')
+                .filter(|p| !p.is_empty())
+                .map(PathBuf::from)
+                .collect()
+        });
         let mut tasks = vec![
             iced::system::theme().map(Message::SystemTheme),
             window::oldest().map(Message::WinId),
@@ -881,8 +879,7 @@ impl App {
         let typed = self
             .name_edits
             .get(i)
-            .map(|n| n.trim().to_string())
-            .unwrap_or_default();
+            .map_or_default(|n| n.trim().to_string());
         if !typed.is_empty() {
             // the name is used as it is shown, so a typed one is saved first
             self.save_speaker_names();
@@ -1231,7 +1228,7 @@ impl App {
         let t = theme::PLAYER;
         let marks = marks_ui::marks(&self.marks);
         let finding_chapters = jobs::pending(&self.queue, &out::JobKind::Chapters { job: id });
-        let name = self.job(id).map(Job::name).unwrap_or_default();
+        let name = self.job(id).map_or_default(Job::name);
         let mut top: Vec<Element<'_, Message>> = vec![
             icons::tip(
                 button(icons::icon(icons::BACK, 18.0, t.text))
@@ -1667,7 +1664,7 @@ impl App {
                             if self.jobs.iter().any(|j| j.path == f) {
                                 continue;
                             }
-                            let size = std::fs::metadata(&f).map(|m| m.len()).unwrap_or(0);
+                            let size = std::fs::metadata(&f).map_or(0, |m| m.len());
                             let id = self.next_id;
                             self.next_id += 1;
                             let mut job = Job::new(id, f, size);
@@ -1676,13 +1673,13 @@ impl App {
                             added.push(id);
                         }
                         engine::audio::Probe::Invalid(why) => {
-                            skipped.push(format!("{name}: {}", clean_separators(&why)))
+                            skipped.push(format!("{name}: {}", clean_separators(&why)));
                         }
                     }
                 }
                 self.ws_jobs_added(&added);
                 if !skipped.is_empty() {
-                    let mut lines = self.notice.take().map(|(l, _)| l).unwrap_or_default();
+                    let mut lines = self.notice.take().map_or_default(|(l, _)| l);
                     lines.extend(skipped);
                     lines.truncate(8);
                     self.notice = Some((lines, Instant::now()));
@@ -1943,7 +1940,7 @@ impl App {
                 self.open_page(Page::Transcript(id))
             }
             Message::LocateMedia(id) => {
-                let name = self.job(id).map(Job::name).unwrap_or_default();
+                let name = self.job(id).map_or_default(Job::name);
                 Task::perform(pick_media(name), move |path| {
                     Message::MediaLocated(id, path)
                 })
@@ -1958,7 +1955,7 @@ impl App {
                 }
                 self.ws_relinked(id, &path);
                 if let Some(j) = self.job_mut(id) {
-                    j.size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+                    j.size = std::fs::metadata(&path).map_or(0, |m| m.len());
                     j.path = path;
                     // one that was never transcribed can now be
                     if j.media_missing && j.paths.is_none() {
@@ -1976,12 +1973,11 @@ impl App {
                     let more: Vec<text_editor::Content> = self
                         .job(id)
                         .and_then(|j| j.transcript.as_ref())
-                        .map(|t| {
+                        .map_or_default(|t| {
                             (have..t.utterances.len().min(self.shown))
                                 .map(|i| row_content(&self.row_text(t, i)))
                                 .collect()
-                        })
-                        .unwrap_or_default();
+                        });
                     self.rows.extend(more);
                 }
                 Task::none()
@@ -2283,11 +2279,7 @@ impl App {
     fn row_text(&self, t: &Transcript, i: usize) -> String {
         match self.viewed_texts() {
             Some(texts) => texts.get(i).cloned().unwrap_or_default(),
-            None => t
-                .utterances
-                .get(i)
-                .map(|u| u.text.clone())
-                .unwrap_or_default(),
+            None => t.utterances.get(i).map_or_default(|u| u.text.clone()),
         }
     }
 
@@ -2297,12 +2289,11 @@ impl App {
         let rows = self
             .job(id)
             .and_then(|j| j.transcript.as_ref())
-            .map(|t| {
+            .map_or_default(|t| {
                 (0..t.utterances.len().min(self.shown))
                     .map(|i| row_content(&self.row_text(t, i)))
                     .collect()
-            })
-            .unwrap_or_default();
+            });
         self.rows = rows;
     }
 
@@ -2358,7 +2349,7 @@ impl App {
             Subscription::none()
         };
         let tick = if self.is_loading() {
-            Subscription::run(tick_stream).map(|_| Message::Tick)
+            Subscription::run(tick_stream).map(|()| Message::Tick)
         } else {
             Subscription::none()
         };
@@ -3065,8 +3056,7 @@ impl App {
         let folder = j
             .path
             .parent()
-            .map(|p| clean_separators(&p.display().to_string()))
-            .unwrap_or_default();
+            .map_or_default(|p| clean_separators(&p.display().to_string()));
         let meta = format!("{}  -  {}", human(j.size), folder);
 
         let (mark, label, color) = match j.state {
@@ -3358,7 +3348,7 @@ impl App {
                 .map_or_else(|| paths.stem.clone().into(), ToOwned::to_owned);
             paths.dir.join(name)
         });
-        let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        let size = std::fs::metadata(&path).map_or(0, |m| m.len());
         let id = self.next_id;
         self.next_id += 1;
         let mut job = Job::new(id, path, size);
@@ -3379,30 +3369,26 @@ impl App {
 
         let mut items: Vec<Element<'a, Message>> = Vec::new();
         for (i, (stage, name)) in j.steps.iter().enumerate() {
-            let (mark, color) = if i < j.step {
-                (icons::CHECK, t.ok)
-            } else if i == j.step {
-                (stage_icon(*stage), t.on_accent)
-            } else {
-                (stage_icon(*stage), t.faint)
+            let reached = i.cmp(&j.step);
+            let (mark, color) = match reached {
+                Ordering::Less => (icons::CHECK, t.ok),
+                Ordering::Equal => (stage_icon(*stage), t.on_accent),
+                Ordering::Greater => (stage_icon(*stage), t.faint),
             };
             let disc = container(icons::icon(mark, 15.0, color))
                 .center_x(Length::Fixed(28.0))
                 .center_y(Length::Fixed(28.0));
-            let badge: Element<'a, Message> = if i < j.step {
-                disc.style(theme::disc(theme::with_alpha(t.ok, 0.18)))
-                    .into()
-            } else if i == j.step {
-                disc.style(theme::disc(t.accent_fill)).into()
-            } else {
-                disc.style(theme::ring(t.faint)).into()
+            let badge: Element<'a, Message> = match reached {
+                Ordering::Less => disc
+                    .style(theme::disc(theme::with_alpha(t.ok, 0.18)))
+                    .into(),
+                Ordering::Equal => disc.style(theme::disc(t.accent_fill)).into(),
+                Ordering::Greater => disc.style(theme::ring(t.faint)).into(),
             };
-            let label_color = if i == j.step {
-                t.text
-            } else if i < j.step {
-                t.muted
-            } else {
-                t.faint
+            let label_color = match reached {
+                Ordering::Less => t.muted,
+                Ordering::Equal => t.text,
+                Ordering::Greater => t.faint,
             };
             items.push(
                 row![badge, text(name.clone()).size(13).color(label_color)]
@@ -3425,12 +3411,12 @@ impl App {
         }
         let stepper = layout::flow(items, 6.0, Length::Shrink);
 
-        let elapsed = j.started.map(|s| s.elapsed().as_secs()).unwrap_or(0);
+        let elapsed = j.started.map_or(0, |s| s.elapsed().as_secs());
         let eta = (j.progress > 0.04 && j.progress < 1.0)
             .then_some((elapsed as f32 * (1.0 - j.progress) / j.progress) as u64);
         let mut meta = tr!("{0} elapsed", mmss(elapsed));
         if let Some(e) = eta {
-            meta.push_str(&format!("  -  {}", time_left(e)));
+            let _ = write!(meta, "  -  {}", time_left(e));
         }
         let clock = self.epoch.elapsed().as_secs_f32();
 
@@ -3536,17 +3522,16 @@ impl App {
                     .padding([5, 12])
                     .style(theme::chip(t.accent)),
                     column![
-                        text(
-                            gpu.map(|g| g.name.clone())
-                                .unwrap_or_else(|| tr!("No GPU found - using the CPU").into())
-                        )
+                        text(gpu.map_or_else(
+                            || tr!("No GPU found - using the CPU").into(),
+                            |g| g.name.clone()
+                        ))
                         .size(14)
                         .color(t.text),
-                        text(
-                            gpu.and_then(|g| g.vram_mb)
-                                .map(|m| tr!("{0:.1} GB video memory", m as f64 / 1024.0))
-                                .unwrap_or_else(|| d.reason.clone())
-                        )
+                        text(gpu.and_then(|g| g.vram_mb).map_or_else(
+                            || d.reason.clone(),
+                            |m| tr!("{0:.1} GB video memory", m as f64 / 1024.0)
+                        ))
                         .size(12)
                         .color(t.muted),
                     ]
@@ -3803,7 +3788,7 @@ impl App {
                         .style(theme::disc(c)),
                     text_input(
                         &clean_separators(&s.name),
-                        self.name_edits.get(i).map(String::as_str).unwrap_or("")
+                        self.name_edits.get(i).map_or("", String::as_str)
                     )
                     .on_input(move |v| Message::RenameSpeaker(i, v))
                     .size(13)
@@ -4694,7 +4679,7 @@ fn mmss(secs: u64) -> String {
 }
 
 /// Label, filled bar (turns amber / red when nearly full) and value.
-fn meter<'a>(t: Tokens, label: &'a str, fraction: f32, value: String) -> Element<'a, Message> {
+fn meter(t: Tokens, label: &str, fraction: f32, value: String) -> Element<'_, Message> {
     let f = fraction.clamp(0.0, 1.0);
     let color = if f > 0.92 {
         t.bad
@@ -4894,8 +4879,7 @@ async fn pick_files() -> Vec<PathBuf> {
         .add_filter(tr!("Video / audio"), MEDIA_EXTENSIONS)
         .pick_files()
         .await
-        .map(|files| files.into_iter().map(|f| f.path().to_path_buf()).collect())
-        .unwrap_or_default()
+        .map_or_default(|files| files.into_iter().map(|f| f.path().to_path_buf()).collect())
 }
 
 /// A result folder, or the `<stem>.json` inside one.

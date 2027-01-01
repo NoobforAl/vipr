@@ -1,5 +1,6 @@
 //! What an export makes, and the `media` job that makes it. Kept apart from the dialog so it can be tested on its own.
 
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 use engine::cuts::{self, Cut};
@@ -444,54 +445,61 @@ impl ExportOptions {
             let parts = cuts::kept(&input.cuts, input.duration);
             let n = parts.len();
             if with_video {
-                graph.push_str(&format!(
+                let _ = write!(
+                    graph,
                     "[{i}:v:0]scale={width}:{height}:force_original_aspect_ratio=decrease,\
                      pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setsar=1,fps={fps},format=yuv420p,split={n}"
-                ));
+                );
                 for k in 0..n {
-                    graph.push_str(&format!("[vs{i}_{k}]"));
+                    let _ = write!(graph, "[vs{i}_{k}]");
                 }
                 graph.push(';');
             }
             if input.has_audio {
-                graph.push_str(&format!(
+                let _ = write!(
+                    graph,
                     "[{i}:a:0]aresample=48000,aformat=sample_fmts=fltp:channel_layouts=stereo,asplit={n}"
-                ));
+                );
                 for k in 0..n {
-                    graph.push_str(&format!("[as{i}_{k}]"));
+                    let _ = write!(graph, "[as{i}_{k}]");
                 }
                 graph.push(';');
             }
             for (k, (start, end)) in parts.iter().enumerate() {
                 if with_video {
-                    graph.push_str(&format!(
+                    let _ = write!(
+                        graph,
                         "[vs{i}_{k}]trim={},setpts=PTS-STARTPTS[v{i}_{k}];",
                         range(*start, *end)
-                    ));
-                    joined.push_str(&format!("[v{i}_{k}]"));
+                    );
+                    let _ = write!(joined, "[v{i}_{k}]");
                 }
                 if input.has_audio {
-                    graph.push_str(&format!(
+                    let _ = write!(
+                        graph,
                         "[as{i}_{k}]atrim={},asetpts=PTS-STARTPTS[a{i}_{k}];",
                         range(*start, *end)
-                    ));
+                    );
                 } else {
                     let length = end.unwrap_or(input.duration) - start;
-                    graph.push_str(&format!(
+                    let _ = write!(
+                        graph,
                         "anullsrc=r=48000:cl=stereo,atrim=duration={length:.3},\
                          aformat=sample_fmts=fltp:channel_layouts=stereo[a{i}_{k}];"
-                    ));
+                    );
                 }
-                joined.push_str(&format!("[a{i}_{k}]"));
+                let _ = write!(joined, "[a{i}_{k}]");
                 count += 1;
             }
         }
         graph.push_str(&joined);
-        graph.push_str(&format!("concat=n={count}:v={}:a=1", u8::from(with_video)));
+        let _ = write!(graph, "concat=n={count}:v={}:a=1", u8::from(with_video));
         if with_video {
             graph.push_str("[cv][a];");
             match subtitles.filter(|_| self.subtitles == SubtitleMode::Burn) {
-                Some(file) => graph.push_str(&format!("[cv]subtitles={file}[v]")),
+                Some(file) => {
+                    let _ = write!(graph, "[cv]subtitles={file}[v]");
+                }
                 None => graph.push_str("[cv]null[v]"),
             }
         } else {
@@ -537,8 +545,8 @@ impl Frame {
         let height = resolution.height().map_or(h, |most| most.min(h));
         let even = |v: f64| ((v.round() as u32) & !1).max(2);
         Frame {
-            width: even(w as f64 * height as f64 / h as f64),
-            height: even(height as f64),
+            width: even(f64::from(w) * f64::from(height) / f64::from(h)),
+            height: even(f64::from(height)),
             fps: first
                 .2
                 .filter(|f| f.is_finite() && *f > 0.0)
@@ -552,7 +560,7 @@ mod tests {
     use super::*;
 
     /// The value of an encoder option.
-    fn option<'a>(settings: &'a Option<EncoderSettings>, key: &str) -> Option<&'a str> {
+    fn option<'a>(settings: Option<&'a EncoderSettings>, key: &str) -> Option<&'a str> {
         settings
             .as_ref()?
             .options
@@ -561,7 +569,7 @@ mod tests {
             .map(|(_, v)| v.as_str())
     }
 
-    fn name(settings: &Option<EncoderSettings>) -> &str {
+    fn name(settings: Option<&EncoderSettings>) -> &str {
         settings.as_ref().map_or("", |s| &s.name)
     }
 
@@ -791,11 +799,11 @@ mod tests {
     fn auto_tries_the_graphics_card_first_and_the_processor_after() {
         let auto = ExportOptions::default().video_attempts();
         assert_eq!(auto.len(), 2);
-        assert_eq!(name(&auto[0]), "h264_nvenc");
-        assert_eq!(option(&auto[0], "preset"), Some("p5"));
-        assert_eq!(option(&auto[0], "cq"), Some("21"));
-        assert_eq!(name(&auto[1]), "libx264");
-        assert_eq!(option(&auto[1], "preset"), Some("veryfast"));
+        assert_eq!(name(auto[0].as_ref()), "h264_nvenc");
+        assert_eq!(option(auto[0].as_ref(), "preset"), Some("p5"));
+        assert_eq!(option(auto[0].as_ref(), "cq"), Some("21"));
+        assert_eq!(name(auto[1].as_ref()), "libx264");
+        assert_eq!(option(auto[1].as_ref(), "preset"), Some("veryfast"));
         let cpu = ExportOptions {
             encoder: Encoder::Cpu,
             ..ExportOptions::default()
@@ -808,8 +816,8 @@ mod tests {
         }
         .video_attempts();
         assert_eq!(gpu_h265_mp4.len(), 1);
-        assert_eq!(name(&gpu_h265_mp4[0]), "hevc_nvenc");
-        assert_eq!(option(&gpu_h265_mp4[0], "tag"), Some("hvc1"));
+        assert_eq!(name(gpu_h265_mp4[0].as_ref()), "hevc_nvenc");
+        assert_eq!(option(gpu_h265_mp4[0].as_ref(), "tag"), Some("hvc1"));
         let sound = ExportOptions {
             kind: Kind::Audio,
             ..ExportOptions::default()
@@ -827,7 +835,7 @@ mod tests {
                     ..ExportOptions::default()
                 };
                 for video in o.video_attempts() {
-                    assert!(media::has_encoder(name(&video)), "{video:?}");
+                    assert!(media::has_encoder(name(video.as_ref())), "{video:?}");
                 }
             }
         }
@@ -841,7 +849,7 @@ mod tests {
                 encoder: Encoder::Cpu,
                 ..ExportOptions::default()
             };
-            option(&o.video_attempts()[0], "crf")
+            option(o.video_attempts()[0].as_ref(), "crf")
                 .unwrap()
                 .parse::<u32>()
                 .unwrap()
@@ -1020,8 +1028,8 @@ mod tests {
     #[test]
     fn the_style_is_used_where_it_can_show_and_plain_text_elsewhere() {
         let at = |subtitles, container| ExportOptions {
-            subtitles,
             container,
+            subtitles,
             ..ExportOptions::default()
         };
         assert_eq!(

@@ -16,9 +16,9 @@ pub fn output_format(probe: &Probe) -> (u32, u32, f64) {
         (0, _) | (_, 0) => FALLBACK_SIZE,
         size => size,
     };
-    let (long, short) = (w.max(h) as f64, w.min(h) as f64);
+    let (long, short) = (f64::from(w.max(h)), f64::from(w.min(h)));
     let scale = (MAX_LONG / long).min(MAX_SHORT / short).min(1.0);
-    let even = |v: u32| ((v as f64 * scale).round() as u32 & !1).max(2);
+    let even = |v: u32| ((f64::from(v) * scale).round() as u32 & !1).max(2);
     let fps = probe
         .fps
         .filter(|f| f.is_finite() && *f > 0.0)

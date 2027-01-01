@@ -6,7 +6,10 @@
 //! until the first new one exists.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::*};
+use std::sync::atomic::{
+    AtomicBool, AtomicU32, AtomicU64,
+    Ordering::{AcqRel, Acquire, Relaxed, Release},
+};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -125,7 +128,7 @@ impl FramePool {
 
 /// A panic elsewhere must not take playback down with it, and these locks guard plain values.
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
-    m.lock().unwrap_or_else(|e| e.into_inner())
+    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 // ------------------------------------------------------------------------- frame policy
@@ -177,7 +180,7 @@ pub struct Clock {
     /// While set, `now` returns `frozen_value`: paused, or seeking until the first new picture.
     frozen: AtomicBool,
     frozen_value: AtomicU64,
-    /// Wall clock fallback: position = base + (now - wall_started).
+    /// Wall clock fallback: position = base + (now - `wall_started`).
     wall_started_ns: AtomicU64,
 }
 
@@ -544,7 +547,7 @@ impl Callback {
             out.fill(T::EQUILIBRIUM);
             return;
         }
-        let prefill = (self.rate as f64 * AUDIO_PREFILL_SECS) as usize * self.channels;
+        let prefill = (f64::from(self.rate) * AUDIO_PREFILL_SECS) as usize * self.channels;
         let hold = shared.hold.load(Acquire);
         let Some(consumer) = self.consumer.as_mut() else {
             out.fill(T::EQUILIBRIUM);
@@ -752,7 +755,7 @@ impl std::fmt::Debug for Session {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Session")
             .field("input", &self.inner.cfg.input)
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
@@ -896,7 +899,7 @@ impl Session {
         if cfg.has_audio && cfg.use_audio_device {
             match open_audio(&shared) {
                 Ok(out) => {
-                    shared.clock.rate.store(out.rate as u64, Relaxed);
+                    shared.clock.rate.store(u64::from(out.rate), Relaxed);
                     shared.clock.audio_master.store(true, Relaxed);
                     match out.stream.play() {
                         Ok(()) => audio = Some(Audio { out, pending: None }),

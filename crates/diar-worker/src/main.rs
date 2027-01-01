@@ -2,7 +2,7 @@
 //! run with ONNX Runtime on the CPU).
 //!
 //!   diar-worker --audio meeting.mp4 --segmentation segmentation-3.0.onnx \
-//!               --embedding wespeaker_en_voxceleb_CAM++.onnx --out meeting.diar.json [--num-speakers 2]
+//!               --embedding `wespeaker_en_voxceleb_CAM++.onnx` --out meeting.diar.json [--num-speakers 2]
 //!
 //! stdout: JSON-lines events (`audio`, `progress`, `done`, `error`), same style as `asr-worker`.
 //! Output file: `{"num_speakers":2,"audio_seconds":..,"elapsed_seconds":..,"turns":[{"start","end","speaker"}],
@@ -14,7 +14,10 @@ use std::time::Instant;
 
 use anyhow::{Context, Result, anyhow};
 use clap::Parser;
-use diar_worker::*;
+use diar_worker::{
+    SAMPLE_RATE, WINDOW, WindowSeg, agglomerative, class_members, cluster_auto, cluster_k, fbank,
+    frame_range, merge_frames, normalize, renumber_by_first_appearance, speaker_prints,
+};
 use engine::diar::DiarTurn;
 use ort::session::Session;
 use ort::session::builder::GraphOptimizationLevel;
@@ -339,14 +342,8 @@ fn run(args: &Args) -> Result<()> {
     let embedding_model = args
         .embedding
         .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let speakers_found = turns
-        .iter()
-        .map(|t| t.speaker)
-        .max()
-        .map(|m| m + 1)
-        .unwrap_or(0);
+        .map_or_default(|n| n.to_string_lossy().into_owned());
+    let speakers_found = turns.iter().map(|t| t.speaker).max().map_or(0, |m| m + 1);
 
     let elapsed = started.elapsed().as_secs_f64();
     let result = json!({

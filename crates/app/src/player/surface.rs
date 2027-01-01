@@ -11,7 +11,7 @@ use iced::{Event, Rectangle, mouse, window};
 
 use super::session::{Frame, Shared};
 
-const WGSL: &str = r#"
+const WGSL: &str = r"
 struct Uniforms { scale: vec2<f32>, srgb_target: u32, _pad: u32 };
 @group(0) @binding(0) var<uniform> u: Uniforms;
 @group(0) @binding(1) var y_tex: texture_2d<f32>;
@@ -58,14 +58,14 @@ fn fs(in: VsOut) -> @location(0) vec4<f32> {
     }
     return vec4(rgb, 1.0);
 }
-"#;
+";
 
-/// The WGSL `Uniforms`: scale.x, scale.y, srgb_target, padding.
+/// The WGSL `Uniforms`: scale.x, scale.y, `srgb_target`, padding.
 fn uniform_bytes(scale: [f32; 2], srgb_target: bool) -> [u8; 16] {
     let mut out = [0u8; 16];
     out[0..4].copy_from_slice(&scale[0].to_ne_bytes());
     out[4..8].copy_from_slice(&scale[1].to_ne_bytes());
-    out[8..12].copy_from_slice(&(srgb_target as u32).to_ne_bytes());
+    out[8..12].copy_from_slice(&u32::from(srgb_target).to_ne_bytes());
     out
 }
 
@@ -147,7 +147,7 @@ impl shader::Pipeline for VideoPipeline {
                 module: &module,
                 entry_point: Some("vs"),
                 buffers: &[],
-                compilation_options: Default::default(),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
             },
             fragment: Some(wgpu::FragmentState {
                 module: &module,
@@ -157,7 +157,7 @@ impl shader::Pipeline for VideoPipeline {
                     blend: None,
                     write_mask: wgpu::ColorWrites::ALL,
                 })],
-                compilation_options: Default::default(),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
             }),
             primitive: wgpu::PrimitiveState {
                 topology: wgpu::PrimitiveTopology::TriangleStrip,
@@ -253,10 +253,10 @@ impl VideoPipeline {
     /// theme). All-zero planes would not do: in YUV they decode to green.
     fn write_black(&mut self, queue: &wgpu::Queue) {
         self.ensure_textures(1, 1);
-        if let Some(t) = self.textures.as_ref() {
-            write_plane(queue, &t[0], &[16], 1, 1);
-            write_plane(queue, &t[1], &[128], 1, 1);
-            write_plane(queue, &t[2], &[128], 1, 1);
+        if let Some([luma, blue, red]) = self.textures.as_ref() {
+            write_plane(queue, luma, &[16], 1, 1);
+            write_plane(queue, blue, &[128], 1, 1);
+            write_plane(queue, red, &[128], 1, 1);
         }
         self.last_scale = [1.0, 1.0];
         self.last_seq = 0;
@@ -296,7 +296,7 @@ impl std::fmt::Debug for VideoPrimitive {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("VideoPrimitive")
             .field("seq", &self.frame.seq)
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
@@ -326,7 +326,8 @@ impl shader::Primitive for VideoPrimitive {
         pipeline.ensure_textures(f.width, f.height);
 
         let scale = letterbox((f.width, f.height), (bounds.width, bounds.height));
-        if new_size || scale != pipeline.last_scale {
+        // compared bit for bit: any change at all means the uniforms are written again
+        if new_size || scale.map(f32::to_bits) != pipeline.last_scale.map(f32::to_bits) {
             pipeline.last_scale = scale;
             let bytes = uniform_bytes(scale, pipeline.srgb_target);
             queue.write_buffer(&pipeline.uniforms, 0, &bytes);
@@ -335,11 +336,11 @@ impl shader::Primitive for VideoPrimitive {
         if f.seq != pipeline.last_seq {
             pipeline.last_seq = f.seq;
             let (y, u, v) = f.planes();
-            if let Some(t) = pipeline.textures.as_ref() {
+            if let Some([luma, blue, red]) = pipeline.textures.as_ref() {
                 let (cw, ch) = (f.width / 2, f.height / 2);
-                write_plane(queue, &t[0], y, f.width, f.height);
-                write_plane(queue, &t[1], u, cw, ch);
-                write_plane(queue, &t[2], v, cw, ch);
+                write_plane(queue, luma, y, f.width, f.height);
+                write_plane(queue, blue, u, cw, ch);
+                write_plane(queue, red, v, cw, ch);
             }
         }
     }
@@ -422,10 +423,10 @@ mod tests {
     fn letterbox_keeps_proportions() {
         // wide window: bars left and right
         let [x, y] = letterbox((1600, 900), (1600.0, 450.0));
-        assert!((x - 0.5).abs() < 1e-4 && y == 1.0);
+        assert!((x - 0.5).abs() < 1e-4 && (y - 1.0).abs() < 1e-4);
         // tall window: bars above and below
         let [x, y] = letterbox((1600, 900), (800.0, 900.0));
-        assert!(x == 1.0 && (y - 0.5).abs() < 1e-4);
+        assert!((x - 1.0).abs() < 1e-4 && (y - 0.5).abs() < 1e-4);
         // exact fit
         assert_eq!(letterbox((1600, 900), (1600.0, 900.0)), [1.0, 1.0]);
         // no height yet must not divide by zero

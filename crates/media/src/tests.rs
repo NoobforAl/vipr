@@ -1,6 +1,7 @@
 //! Everything on real files, which these tests make themselves from FFmpeg's test sources.
 //! `cargo test -p media`
 
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::ptr;
 
@@ -141,7 +142,12 @@ fn remux(from: &Path, to: &Path, format: &str, change: Change) {
             if input.kind(i) == ffi::AVMediaType::AVMEDIA_TYPE_AUDIO {
                 if let Some(title) = change.track_titles.get(audio) {
                     let title = ff::cstring(title).unwrap();
-                    ffi::av_dict_set(&mut (*new).metadata, c"title".as_ptr(), title.as_ptr(), 0);
+                    ffi::av_dict_set(
+                        &raw mut (*new).metadata,
+                        c"title".as_ptr(),
+                        title.as_ptr(),
+                        0,
+                    );
                 }
                 audio += 1;
             }
@@ -150,8 +156,8 @@ fn remux(from: &Path, to: &Path, format: &str, change: Change) {
             {
                 let par = (*new).codecpar;
                 let data = ffi::av_packet_side_data_new(
-                    &mut (*par).coded_side_data,
-                    &mut (*par).nb_coded_side_data,
+                    &raw mut (*par).coded_side_data,
+                    &raw mut (*par).nb_coded_side_data,
                     ffi::AVPacketSideDataType::AV_PKT_DATA_DISPLAYMATRIX,
                     36,
                     0,
@@ -172,7 +178,7 @@ fn remux(from: &Path, to: &Path, format: &str, change: Change) {
             let stream = muxer.add_copy(par, ff::rational(1, 90_000)).unwrap();
             (*stream).disposition = ffi::AV_DISPOSITION_ATTACHED_PIC;
             let mut par = par;
-            ffi::avcodec_parameters_free(&mut par);
+            ffi::avcodec_parameters_free(&raw mut par);
             ((*stream).index as usize, png)
         }
     });
@@ -578,7 +584,10 @@ fn seeking_is_as_exact_as_ffmpegs_ss() {
             .collect();
         assert!(off[1] < 0.5 && off[1] < off[0], "at {start}: {off:?}");
     }
-    assert!(frames(&mp4, 10.0, format(320, 180)).is_empty());
+    assert_eq!(
+        frames(&mp4, 10.0, format(320, 180)),
+        [] as [std::vec::Vec<u8>; 0]
+    );
 
     // a sweep never repeats, so a sound seek that is off shows
     let wav = dir.path("sweep.wav");
@@ -2121,7 +2130,7 @@ fn slides(dir: &Folder, name: &str, hold: f64, sound: Option<f64>) -> PathBuf {
     let plain = dir.path(&format!("plain {name}"));
     let mut graph = "color=c=black:size=320x180:rate=30,trim=end_frame=31[v]".to_string();
     if let Some(seconds) = sound {
-        graph += &format!(";sine=sample_rate=8000:duration={seconds}[a]");
+        let _ = write!(graph, ";sine=sample_rate=8000:duration={seconds}[a]");
     }
     let video = x264().option("bf", 0);
     generate(&plain, "mp4", Some(video), aac(), &graph);

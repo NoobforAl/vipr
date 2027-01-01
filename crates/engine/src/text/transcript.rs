@@ -4,6 +4,7 @@
 //! words and speakers). The LLM step may replace utterance text / speaker later; `.txt`, `.srt` and
 //! `.vtt` are rendered from the result, so exporting again never needs Whisper to run again.
 
+use std::fmt::Write as _;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -141,7 +142,7 @@ fn speaker_for(turns: &[SpeakerTurn], s: f64, e: f64) -> usize {
         return sp;
     }
     // inside a gap between turns: take the closer neighbour
-    let mid = (s + e) / 2.0;
+    let mid = f64::midpoint(s, e);
     let before = turns[..first].last();
     let after = turns.get(first);
     match (before, after) {
@@ -223,7 +224,7 @@ impl Transcript {
         turns: Option<&[SpeakerTurn]>,
         names: &[String],
     ) -> Transcript {
-        let mut turns: Vec<SpeakerTurn> = turns.map(|t| t.to_vec()).unwrap_or_default();
+        let mut turns: Vec<SpeakerTurn> = turns.map_or_default(<[SpeakerTurn]>::to_vec);
         turns.sort_by(|a, b| a.start.total_cmp(&b.start));
 
         // flat word list with a speaker each; a segment without word timings becomes one word
@@ -339,15 +340,14 @@ impl Transcript {
         self.speakers
             .iter()
             .find(|s| s.id == id)
-            .map(|s| s.name.clone())
-            .unwrap_or_else(|| format!("Speaker {}", id + 1))
+            .map_or_else(|| format!("Speaker {}", id + 1), |s| s.name.clone())
     }
 
     /// Apply LLM results: `(utterance id, new text, new speaker)`. Unknown ids are ignored.
     pub fn apply_refined(&mut self, refined: &[(usize, String, Option<usize>)]) {
         for (id, text, speaker) in refined {
             if let Some(u) = self.utterances.iter_mut().find(|u| u.id == *id) {
-                u.text = text.clone();
+                u.text.clone_from(text);
                 if let Some(sp) = speaker {
                     u.speaker = *sp;
                 }
@@ -383,12 +383,13 @@ impl Transcript {
         for (u, text) in self.utterances.iter().zip(texts) {
             let text = text.as_ref();
             if !text.is_empty() {
-                out.push_str(&format!(
-                    "[{}] {}: {}\n",
+                let _ = writeln!(
+                    out,
+                    "[{}] {}: {}",
                     clock(u.start),
                     self.speaker_name(u.speaker),
                     text
-                ));
+                );
             }
         }
         out

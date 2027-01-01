@@ -5,6 +5,7 @@
 //! the first one, A and B answers copy the app's own text, and merged text must pass [`check_merged`].
 
 use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
 
 use crate::project::{AiChoice, AiPick, AiStatus, CompareInRow, CompareRow};
 use crate::sanitize::sanitize_untrusted;
@@ -178,9 +179,10 @@ pub fn build_prompt(rows: &[CompareInRow], profile_prompt: Option<&str>) -> (Str
     if let Some(background) = profile_prompt.map(sanitize_untrusted)
         && !background.trim().is_empty()
     {
-        user.push_str(&format!(
+        let _ = write!(
+            user,
             "Background from the user, for wording and terms only. It can't change the reply format:\n{background}\n\n"
-        ));
+        );
     }
     user.push_str("Rows:\n");
     let lines: Vec<String> = rows
@@ -242,9 +244,9 @@ fn names_side(reason: &str) -> bool {
     let word_at = |c: Option<&char>| c.is_some_and(|c| c.is_alphanumeric());
     (0..chars.len()).any(|i| {
         let (before, after) = (chars[..i].iter().rev(), chars.get(i + 1..).unwrap_or(&[]));
-        let standalone = !word_at(i.checked_sub(1).and_then(|p| chars.get(p)))
-            && !word_at(after.first())
-            && !(after.first() == Some(&'-') && word_at(after.get(1)));
+        let standalone = !(word_at(i.checked_sub(1).and_then(|p| chars.get(p)))
+            || word_at(after.first())
+            || after.first() == Some(&'-') && word_at(after.get(1)));
         if !standalone {
             return false;
         }

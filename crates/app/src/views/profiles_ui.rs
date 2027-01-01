@@ -91,7 +91,7 @@ fn init_from(state: &mut State, path: &Path) -> Out {
     state.store = Some(loaded.store);
     // the notice can quote the file's content and its path, so it counts as untrusted
     let notice = loaded.notice.as_deref().map(clean_separators);
-    state.notice = notice.clone();
+    state.notice.clone_from(&notice);
     select(state, first);
     notice.map_or(Out::None, Out::Alert)
 }

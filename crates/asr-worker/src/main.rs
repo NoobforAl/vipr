@@ -7,11 +7,13 @@
 //!   asr-worker --model ggml-large-v3-turbo-q8_0.bin --audio meeting.mp4 --out meeting.asr.json
 //!
 //! Events (one JSON object per line on stdout):
+//! ```text
 //!   {"event":"audio","seconds":123.4}            audio decoded
 //!   {"event":"model_loaded","seconds":1.2}
 //!   {"event":"progress","percent":42}
 //!   {"event":"done","output":"...","segments":200,"audio_seconds":..,"elapsed_seconds":..,"realtime_factor":..}
 //!   {"event":"error","message":"..."}            followed by exit code 1
+//! ```
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -125,10 +127,7 @@ fn load_glossary(path: &Path) -> Result<Vec<String>> {
 /// audio chunk that was transcribed, so times land on the original timeline.
 fn collect_segments(state: &whisper_rs::WhisperState, offset: f64, out: &mut Vec<Segment>) {
     for seg in state.as_iter() {
-        let text = seg
-            .to_str_lossy()
-            .map(|s| s.trim().to_string())
-            .unwrap_or_default();
+        let text = seg.to_str_lossy().map_or_default(|s| s.trim().to_string());
         if text.is_empty() {
             continue;
         }
@@ -143,8 +142,7 @@ fn collect_segments(state: &whisper_rs::WhisperState, offset: f64, out: &mut Vec
             };
             let piece = tok
                 .to_str_lossy()
-                .map(|s| s.into_owned())
-                .unwrap_or_default();
+                .map_or_default(std::borrow::Cow::into_owned);
             if piece.is_empty() || piece.starts_with("[_") || piece.starts_with("<|") {
                 continue; // special token
             }
@@ -277,7 +275,7 @@ fn run(args: &Args) -> Result<()> {
         let regions: Vec<(f64, f64)> = vctx
             .segments_from_samples(vparams, &samples)
             .context("running VAD")?
-            .map(|seg| (seg.start as f64 / 100.0, seg.end as f64 / 100.0))
+            .map(|seg| (f64::from(seg.start) / 100.0, f64::from(seg.end) / 100.0))
             .collect();
         let speech_seconds: f64 = regions.iter().map(|(s, e)| e - s).sum();
         event(json!({"event": "vad", "regions": regions.len(), "speech_seconds": speech_seconds}));

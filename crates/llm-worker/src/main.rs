@@ -16,18 +16,24 @@
 //! result is saved. Their `done` events carry the counts of `TranslateStats` and `CompareStats`.
 //!
 //! Input JSON:
+//! ```text
 //!   {"utterances":[{"id":1,"start":12.3,"speaker":"Speaker 1","text":"..."}],
 //!    "about":{"description":"...","speaker_names":{"Speaker 1":"Alex"},"category":"software-meeting"},
 //!    "glossary":["Cloudflare"]}                                  (about / glossary optional)
+//! ```
 //! Output JSON:
+//! ```text
 //!   {"utterances":[same ids, cleaned text / speaker],
 //!    "changes":[{"id":N,"kind":"TEXT|SPEAKER|REJECTED","before":"..","after":"..","reason":"rewrite|speaker-flip"}],
 //!    "stats":{"text_edits":N,"speaker_edits":N,"rejected":N,"skipped":N,"elapsed_seconds":..}}
+//! ```
 //!
 //! Events on stdout (one JSON object per line):
+//! ```text
 //!   {"event":"model_loaded","seconds":..}  {"event":"progress","percent":..}
 //!   {"event":"done","output":"..","text_edits":..,"speaker_edits":..,"rejected":..,"skipped":..,"elapsed_seconds":..}
 //!   {"event":"error","message":".."}  followed by exit code 1
+//! ```
 
 use std::path::{Path, PathBuf};
 use std::time::Instant;
@@ -579,7 +585,7 @@ mod tests {
         std::fs::write(&input, r#"{"rows":[]}"#).unwrap();
         run(&parsed("compare")).unwrap();
         let written: CompareOutput = fsio::load_json(&out).unwrap();
-        assert!(written.rows.is_empty());
+        assert_eq!(written.rows, [] as [engine::project::CompareOutRow; 0]);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

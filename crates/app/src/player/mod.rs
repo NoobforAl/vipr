@@ -297,8 +297,7 @@ fn track_notice(probe: &Probe) -> Option<String> {
     let title = probe.audio_tracks[0]
         .title
         .as_deref()
-        .map(|t| format!(" ({})", engine::lang::clean_separators(t)))
-        .unwrap_or_default();
+        .map_or_default(|t| format!(" ({})", engine::lang::clean_separators(t)));
     Some(tr!("Playing audio track 1 of {total}{title}."))
 }
 
@@ -317,9 +316,9 @@ pub fn close(state: &mut State) {
     let (volume, unmuted_volume) = (state.volume, state.unmuted_volume);
     let token = state.token + 1;
     *state = State {
+        token,
         volume,
         unmuted_volume,
-        token,
         ..State::default()
     };
 }
@@ -603,7 +602,7 @@ fn handle(state: &mut State, msg: Msg) -> (Task<Msg>, Out) {
         }
         Msg::TracksLoaded(token, Some(set)) if token == state.token => {
             set_tracks(state, set.tracks.clone());
-            state.chapters = set.chapters.clone();
+            state.chapters.clone_from(&set.chapters);
             state.chapters_stale = set.chapters_stale;
         }
         Msg::CutStart if !state.cuts_locked => state.cut_in = Some(state.position),
@@ -711,7 +710,7 @@ fn on_loaded(state: &mut State, loaded: Option<Arc<Loaded>>) -> Task<Msg> {
     state.cut_undo.clear();
     match &loaded.cuts {
         Ok(cuts) => {
-            state.cuts = cuts.clone();
+            state.cuts.clone_from(cuts);
             state.cuts_locked = false;
         }
         Err(problem) => {
@@ -720,9 +719,9 @@ fn on_loaded(state: &mut State, loaded: Option<Arc<Loaded>>) -> Task<Msg> {
             state.notices.push(problem.clone());
         }
     }
-    state.notices = loaded.set.problems.clone();
+    state.notices.clone_from(&loaded.set.problems);
     set_tracks(state, loaded.set.tracks.clone());
-    state.chapters = loaded.set.chapters.clone();
+    state.chapters.clone_from(&loaded.set.chapters);
     state.chapters_stale = loaded.set.chapters_stale;
     if let Err(phase) = phase_after_load(&loaded, &media_name(&job)) {
         state.phase = phase;
@@ -798,7 +797,7 @@ fn tick_layout(marks: &[Mark], duration: f64) -> (Vec<(u16, MarkKind)>, u16) {
         .iter()
         .map(|m| {
             let f = (m.time / duration).clamp(0.0, 1.0);
-            ((f * TICK_SCALE as f64).round() as u32, m.kind)
+            ((f * f64::from(TICK_SCALE)).round() as u32, m.kind)
         })
         .collect();
     at.sort_by_key(|(p, _)| *p);
@@ -881,7 +880,7 @@ fn cut_layout(cuts: &[Cut], cut_in: Option<f64>, duration: f64) -> (Vec<(u16, u1
         ranges.push((from, from));
     }
     ranges.sort_by(|a, b| a.0.total_cmp(&b.0));
-    let at = |t: f64| ((t / duration).clamp(0.0, 1.0) * TICK_SCALE as f64).round() as u32;
+    let at = |t: f64| ((t / duration).clamp(0.0, 1.0) * f64::from(TICK_SCALE)).round() as u32;
     let mut last = 0;
     let mut pieces = Vec::new();
     for (start, end) in ranges {
@@ -1026,7 +1025,7 @@ fn chapter_portions(chapters: &[Chapter], duration: f64) -> Vec<u16> {
         .map(|i| {
             let end = chapters.get(i + 1).map_or(duration, |next| next.start);
             let share = ((end - chapters[i].start) / duration).clamp(0.0, 1.0);
-            ((share * TICK_SCALE as f64).round() as u16).max(1)
+            ((share * f64::from(TICK_SCALE)).round() as u16).max(1)
         })
         .collect()
 }
@@ -1039,7 +1038,7 @@ fn chapter_at(chapters: &[Chapter], position: f64) -> Option<usize> {
 }
 
 /// One clickable piece per chapter, lined up with the seek bar under it.
-fn chapter_strip<'a>(state: &'a State, t: Tokens) -> Option<Element<'a, Msg>> {
+fn chapter_strip(state: &State, t: Tokens) -> Option<Element<'_, Msg>> {
     if state.chapters.is_empty() || state.duration <= 0.0 {
         return None;
     }
@@ -1099,7 +1098,7 @@ fn tool<'a>(icon: &'static str, size: f32, tip: &'a str, msg: Msg, t: Tokens) ->
 }
 
 /// The speaker, then a box showing the level that is also the slider.
-fn volume_box<'a>(state: &'a State, t: Tokens) -> Element<'a, Msg> {
+fn volume_box(state: &State, t: Tokens) -> Element<'_, Msg> {
     let speaker = if state.volume > 0.0 {
         icons::VOLUME
     } else {
@@ -1362,7 +1361,7 @@ fn controls<'a>(
     .into()
 }
 
-fn black<'a>(content: Element<'a, Msg>) -> Element<'a, Msg> {
+fn black(content: Element<'_, Msg>) -> Element<'_, Msg> {
     container(content)
         .width(Length::Fill)
         .height(Length::Fill)
@@ -1448,7 +1447,7 @@ fn subtitle(line: &str, strength: f32) -> Element<'_, Msg> {
 }
 
 /// Audio files: the current line among its neighbours, each one a place to jump to.
-fn transcript_area<'a>(state: &'a State, t: Tokens) -> Element<'a, Msg> {
+fn transcript_area(state: &State, t: Tokens) -> Element<'_, Msg> {
     let Some(track) = state.tracks.get(state.active) else {
         return message_area(
             t,
@@ -1862,7 +1861,7 @@ mod tests {
     #[test]
     fn ticks_outside_the_media_are_clamped_and_no_duration_means_none() {
         let (gaps, tail) = tick_layout(&[mark(500.0, MarkKind::Flag)], 100.0);
-        assert_eq!(gaps[0].0 as u32, TICK_SCALE);
+        assert_eq!(u32::from(gaps[0].0), TICK_SCALE);
         assert_eq!(tail, 0);
         assert!(gap(tail).is_none(), "a zero portion would not stay zero");
         let (gaps, _) = tick_layout(&[mark(1.0, MarkKind::Flag)], 0.0);

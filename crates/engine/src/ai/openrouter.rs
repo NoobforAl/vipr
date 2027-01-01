@@ -180,13 +180,9 @@ pub fn chat_body(
 fn error_of(status: u16, body: &Value) -> Option<ApiError> {
     let message = body["error"]["message"]
         .as_str()
-        .map(str::to_string)
-        .unwrap_or_else(|| format!("HTTP {status}"));
+        .map_or_else(|| format!("HTTP {status}"), str::to_string);
     // a 200 can still carry an error object when the provider failed after accepting the request
-    let code = body["error"]["code"]
-        .as_u64()
-        .map(|c| c as u16)
-        .unwrap_or(status);
+    let code = body["error"]["code"].as_u64().map_or(status, |c| c as u16);
     if (200..300).contains(&status) && body.get("error").is_none() {
         return None;
     }
@@ -339,9 +335,7 @@ impl Client {
     /// From [`ENV_KEY`] and [`ENV_NO_TRAINING`], as `llm-worker` is started.
     pub fn from_env() -> Result<Client, ApiError> {
         let key = std::env::var(ENV_KEY).map_err(|_| ApiError::BadKey)?;
-        let no_training = std::env::var(ENV_NO_TRAINING)
-            .map(|v| v != "0")
-            .unwrap_or(true);
+        let no_training = std::env::var(ENV_NO_TRAINING).map_or(true, |v| v != "0");
         Client::new(&key, no_training)
     }
 

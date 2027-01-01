@@ -144,7 +144,7 @@ fn silence(like: &Frame) -> Result<Frame> {
     // SAFETY: our own frame, described before its buffers are made
     unsafe {
         ff::check(
-            ffi::av_channel_layout_copy(&mut out.ch_layout, &like.ch_layout),
+            ffi::av_channel_layout_copy(&raw mut out.ch_layout, &raw const like.ch_layout),
             "out of memory",
         )?;
         ff::check(ffi::av_frame_get_buffer(out.as_ptr(), 0), "out of memory")?;
@@ -432,7 +432,7 @@ impl Decoder {
         if frame.ch_layout.order == ffi::AVChannelOrder::AV_CHANNEL_ORDER_UNSPEC {
             let channels = frame.ch_layout.nb_channels;
             // SAFETY: an unspecified layout owns nothing that would leak
-            unsafe { ffi::av_channel_layout_default(&mut frame.ch_layout, channels) };
+            unsafe { ffi::av_channel_layout_default(&raw mut frame.ch_layout, channels) };
         }
         let samples = rational(1, frame.sample_rate);
         // no codec's frame lasts this long at a real sample rate, and resampling one would fill the memory

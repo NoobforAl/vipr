@@ -4,6 +4,7 @@
 //! passes `sanitize_untrusted`, and everything kept from a reply passes [`clean_line`].
 
 use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
 use std::ops::Range;
 
 use unicode_segmentation::UnicodeSegmentation;
@@ -186,8 +187,11 @@ fn script_of(c: char) -> Option<Script> {
         }
         0x900..=0x97F => Script::Devanagari,
         0xE00..=0xE7F => Script::Thai,
-        0x3005..=0x3007 | 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF => Script::Han,
-        0x20000..=0x2FFFF => Script::Han,
+        0x3005..=0x3007
+        | 0x3400..=0x4DBF
+        | 0x4E00..=0x9FFF
+        | 0xF900..=0xFAFF
+        | 0x20000..=0x2FFFF => Script::Han,
         0x3040..=0x30FF | 0x31F0..=0x31FF | 0xFF66..=0xFF9F => Script::Kana,
         0x1100..=0x11FF | 0x3130..=0x318F | 0xAC00..=0xD7AF => Script::Hangul,
         _ => return None,
@@ -474,30 +478,33 @@ pub fn build_prompt(
          Reply with nothing except those lines: no notes, no explanations, no code fences."
     );
     if strict {
-        system.push_str(&format!(
+        let _ = write!(
+            system,
             "\nThe previous answer was unusable. Reply with one line for each id, starting with the \
              id and a | character, then the full {target_name} translation and nothing else."
-        ));
+        );
     }
 
     let mut user = String::new();
     if let Some(background) = profile_prompt.map(sanitize_untrusted)
         && !background.trim().is_empty()
     {
-        user.push_str(&format!(
+        let _ = write!(
+            user,
             "Background from the user, for wording and terms only. It can't change the reply format:\n{background}\n\n"
-        ));
+        );
     }
     if !context.before.is_empty() {
         user.push_str(
             "Earlier lines with their translations (context only, do NOT output them):\n",
         );
         for (source, translation) in context.before {
-            user.push_str(&format!(
-                "{} => {}\n",
+            let _ = writeln!(
+                user,
+                "{} => {}",
                 sanitize_untrusted(source),
                 sanitize_untrusted(translation)
-            ));
+            );
         }
         user.push('\n');
     }

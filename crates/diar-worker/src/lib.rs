@@ -93,7 +93,9 @@ impl WindowSeg {
 pub fn normalize(v: &mut [f32]) {
     let n = v.iter().map(|x| x * x).sum::<f32>().sqrt();
     if n > 1e-12 {
-        v.iter_mut().for_each(|x| *x /= n);
+        for x in v.iter_mut() {
+            *x /= n;
+        }
     }
 }
 
@@ -133,8 +135,7 @@ pub fn kmeans_cosine(
                 (i, 1.0 - best)
             })
             .max_by(|a, b| a.1.total_cmp(&b.1))
-            .map(|(i, _)| i)
-            .unwrap_or(0);
+            .map_or(0, |(i, _)| i);
         centroids.push(embs[far].clone());
     }
 
@@ -204,7 +205,7 @@ pub fn cluster_k(embs: &[Vec<f32>], weights: &[f32], k: usize) -> Clustering {
 /// Result of average-linkage agglomerative clustering.
 #[derive(Debug, Clone)]
 pub struct Agglo {
-    /// Cluster id (0..n_clusters) per input point.
+    /// Cluster id (`0..n_clusters`) per input point.
     pub labels: Vec<usize>,
     pub n_clusters: usize,
     /// Cosine similarity at which each merge happened, in merge order (non-increasing for average linkage,
@@ -308,14 +309,14 @@ pub fn centroids_of(
     labels: &[usize],
     k: usize,
 ) -> Vec<Vec<f32>> {
-    let dim = embs.first().map_or(0, |e| e.len());
+    let dim = embs.first().map_or(0, std::vec::Vec::len);
     let mut sums = vec![vec![0f32; dim]; k];
     for (i, e) in embs.iter().enumerate() {
         for (s, x) in sums[labels[i]].iter_mut().zip(e) {
             *s += weights[i] * x;
         }
     }
-    for c in sums.iter_mut() {
+    for c in &mut sums {
         normalize(c);
     }
     sums
@@ -399,7 +400,7 @@ pub fn cluster_auto(
         keep[c] = false;
         total[h] += total[c];
         total[c] = 0.0;
-        for l in labels.iter_mut() {
+        for l in &mut labels {
             if *l == c {
                 *l = h;
             }
@@ -429,7 +430,7 @@ pub fn cluster_auto(
             next += 1;
         }
     }
-    for l in labels.iter_mut() {
+    for l in &mut labels {
         *l = new_id[target[*l]];
     }
     k = next;
@@ -470,7 +471,7 @@ pub fn merge_frames(frames: &[(f64, f64, usize)], max_gap: f64, min_len: f64) ->
     for t in turns {
         match merged.last_mut() {
             Some(m) if m.speaker == t.speaker && t.start - m.end <= max_gap => {
-                m.end = m.end.max(t.end)
+                m.end = m.end.max(t.end);
             }
             _ => merged.push(t),
         }
@@ -515,7 +516,7 @@ pub fn speaker_prints(
     labels: &[usize],
     order: &[usize],
 ) -> Vec<SpeakerPrint> {
-    let dim = embs.first().map_or(0, |e| e.len());
+    let dim = embs.first().map_or(0, std::vec::Vec::len);
     order
         .iter()
         .map(|&cluster| {

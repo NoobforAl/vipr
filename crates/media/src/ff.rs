@@ -182,7 +182,7 @@ impl std::ops::DerefMut for CodecContext {
 impl Drop for CodecContext {
     fn drop(&mut self) {
         // SAFETY: freed once
-        unsafe { ffi::avcodec_free_context(&mut self.0) }
+        unsafe { ffi::avcodec_free_context(&raw mut self.0) }
     }
 }
 
@@ -197,13 +197,13 @@ impl Dict {
     pub(crate) fn set(&mut self, key: &str, value: &str) -> Result<()> {
         let (key, value) = (cstring(key)?, cstring(value)?);
         // SAFETY: both are terminated, and av_dict_set copies them
-        unsafe { ffi::av_dict_set(&mut self.0, key.as_ptr(), value.as_ptr(), 0) };
+        unsafe { ffi::av_dict_set(&raw mut self.0, key.as_ptr(), value.as_ptr(), 0) };
         Ok(())
     }
 
     /// For the functions that take the options and leave the unused ones behind.
     pub(crate) fn as_mut(&mut self) -> *mut *mut ffi::AVDictionary {
-        &mut self.0
+        &raw mut self.0
     }
 
     pub(crate) fn keys(&self) -> Vec<String> {
@@ -224,7 +224,7 @@ impl Dict {
 impl Drop for Dict {
     fn drop(&mut self) {
         // SAFETY: freed once
-        unsafe { ffi::av_dict_free(&mut self.0) }
+        unsafe { ffi::av_dict_free(&raw mut self.0) }
     }
 }
 
@@ -290,14 +290,18 @@ impl Input {
                 callback: Some(interrupted),
                 opaque: ptr::from_ref(cancel.flag()).cast_mut().cast(),
             };
-            let code =
-                ffi::avformat_open_input(&mut ctx, name.as_ptr(), ptr::null(), options.as_mut());
+            let code = ffi::avformat_open_input(
+                &raw mut ctx,
+                name.as_ptr(),
+                ptr::null(),
+                options.as_mut(),
+            );
             if code < 0 {
                 return Err(fail(code));
             }
             let code = ffi::avformat_find_stream_info(ctx, ptr::null_mut());
             if code < 0 {
-                ffi::avformat_close_input(&mut ctx);
+                ffi::avformat_close_input(&raw mut ctx);
                 return Err(fail(code));
             }
             Ok(Self { ctx, cancel })
@@ -433,6 +437,6 @@ impl Input {
 impl Drop for Input {
     fn drop(&mut self) {
         // SAFETY: closed once
-        unsafe { ffi::avformat_close_input(&mut self.ctx) }
+        unsafe { ffi::avformat_close_input(&raw mut self.ctx) }
     }
 }

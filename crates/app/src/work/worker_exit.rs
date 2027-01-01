@@ -102,7 +102,7 @@ pub(crate) fn read_tail(path: &Path) -> String {
     let Ok(mut file) = std::fs::File::open(path) else {
         return String::new();
     };
-    let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    let len = file.metadata().map_or(0, |m| m.len());
     if file
         .seek(SeekFrom::Start(len.saturating_sub(TAIL)))
         .is_err()
@@ -120,6 +120,8 @@ fn signal_of(status: &ExitStatus) -> Option<i32> {
 }
 
 #[cfg(not(unix))]
+// the same signature as the Unix one above
+#[allow(clippy::trivially_copy_pass_by_ref)]
 fn signal_of(_: &ExitStatus) -> Option<i32> {
     None
 }
@@ -195,7 +197,7 @@ fn fix_for(files: &[String]) -> &'static str {
     }
 }
 
-/// "It could not start because Windows could not find cublas64_13.dll. The CUDA files come with ..."
+/// "It could not start because Windows could not find `cublas64_13.dll`. The CUDA files come with ..."
 fn missing_advice(files: &[String]) -> String {
     let list = files.join(", ");
     let found = tr!("It could not start because Windows could not find {list}.");
@@ -232,7 +234,7 @@ pub(crate) struct Diagnosis {
     /// What stopped, what to do, and the details for a report.
     pub message: String,
     pub cause: Cause,
-    /// "cublas64_13.dll is missing", "it crashed", ...
+    /// "`cublas64_13.dll` is missing", "it crashed", ...
     pub brief: String,
 }
 

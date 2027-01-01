@@ -25,7 +25,9 @@ static SPENT: Mutex<Spent> = Mutex::new(Spent {
 
 /// What all remote calls of this process have cost so far.
 pub fn spent() -> Spent {
-    *SPENT.lock().unwrap_or_else(|e| e.into_inner())
+    *SPENT
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 pub struct RemoteChat {
@@ -59,7 +61,9 @@ impl Chat for RemoteChat {
             .complete(&self.model, system, user, max_new_tokens)
         {
             Ok(reply) => {
-                let mut s = SPENT.lock().unwrap_or_else(|e| e.into_inner());
+                let mut s = SPENT
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 s.calls += 1;
                 s.prompt_tokens += reply.prompt_tokens;
                 s.completion_tokens += reply.completion_tokens;

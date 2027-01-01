@@ -332,103 +332,100 @@ fn small<'a>(s: impl text::IntoFragment<'a>, color: iced::Color) -> iced::widget
 
 fn key_rows<'a>(state: &'a State, t: Tokens) -> Element<'a, Msg> {
     let mut col = column![].spacing(8);
-    match (&state.saved, state.editing) {
-        (Some(masked), false) => {
+    if let (Some(masked), false) = (&state.saved, state.editing) {
+        col = col.push(
+            row![
+                icons::icon(icons::CHECK, 16.0, t.ok),
+                column![
+                    text(tr!("Key saved: {masked}")).size(13).color(t.text),
+                    small(tr!("Kept in {STORE_NAME}, not in any ViPr file."), t.muted),
+                ]
+                .spacing(2)
+                .width(Length::Fill),
+                button(text(tr!("Test")).size(13))
+                    .padding([7, 12])
+                    .style(theme::outline_btn(t))
+                    .on_press_maybe(
+                        (!matches!(state.check, Check::Running)).then_some(Msg::TestKey)
+                    ),
+                button(text(tr!("Replace")).size(13))
+                    .padding([7, 12])
+                    .style(theme::outline_btn(t))
+                    .on_press(Msg::EditKey),
+                button(text(tr!("Remove")).size(13))
+                    .padding([7, 12])
+                    .style(theme::outline_btn(t))
+                    .on_press(Msg::AskRemoveKey),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+        );
+        if state.confirm_remove {
             col = col.push(
                 row![
-                    icons::icon(icons::CHECK, 16.0, t.ok),
-                    column![
-                        text(tr!("Key saved: {masked}")).size(13).color(t.text),
-                        small(tr!("Kept in {STORE_NAME}, not in any ViPr file."), t.muted),
-                    ]
-                    .spacing(2)
+                    text(tr!(
+                        "Remove the saved key? Every AI job will run on this computer again."
+                    ))
+                    .size(13)
+                    .color(t.warn)
                     .width(Length::Fill),
-                    button(text(tr!("Test")).size(13))
-                        .padding([7, 12])
-                        .style(theme::outline_btn(t))
-                        .on_press_maybe(
-                            (!matches!(state.check, Check::Running)).then_some(Msg::TestKey)
-                        ),
-                    button(text(tr!("Replace")).size(13))
-                        .padding([7, 12])
-                        .style(theme::outline_btn(t))
-                        .on_press(Msg::EditKey),
                     button(text(tr!("Remove")).size(13))
                         .padding([7, 12])
                         .style(theme::outline_btn(t))
-                        .on_press(Msg::AskRemoveKey),
-                ]
-                .spacing(8)
-                .align_y(Alignment::Center),
-            );
-            if state.confirm_remove {
-                col = col.push(
-                    row![
-                        text(tr!(
-                            "Remove the saved key? Every AI job will run on this computer again."
-                        ))
-                        .size(13)
-                        .color(t.warn)
-                        .width(Length::Fill),
-                        button(text(tr!("Remove")).size(13))
-                            .padding([7, 12])
-                            .style(theme::outline_btn(t))
-                            .on_press(Msg::RemoveKey),
-                        button(text(tr!("Keep")).size(13))
-                            .padding([7, 12])
-                            .style(theme::outline_btn(t))
-                            .on_press(Msg::KeepKey),
-                    ]
-                    .spacing(8)
-                    .align_y(Alignment::Center),
-                );
-            }
-        }
-        _ => {
-            let typed = !state.typed.trim().is_empty();
-            let mut buttons: Vec<Element<'a, Msg>> = vec![
-                button(text(tr!("Save key")).size(13))
-                    .padding([7, 12])
-                    .style(theme::primary(t))
-                    .on_press_maybe(typed.then_some(Msg::SaveKey))
-                    .into(),
-            ];
-            if state.saved.is_some() {
-                buttons.push(
-                    button(text(tr!("Cancel")).size(13))
+                        .on_press(Msg::RemoveKey),
+                    button(text(tr!("Keep")).size(13))
                         .padding([7, 12])
-                        .style(theme::ghost(t))
-                        .on_press(Msg::CancelEdit)
-                        .into(),
-                );
-            }
-            col = col.push(
-                row![
-                    text_input(
-                        tr!("Paste your OpenRouter API key (sk-or-...)"),
-                        &state.typed
-                    )
-                    .secure(true)
-                    .on_input(Msg::KeyTyped)
-                    .on_submit(Msg::SaveKey)
-                    .size(13)
-                    .padding(8)
-                    .style(theme::input(t)),
-                    row(buttons).spacing(8),
+                        .style(theme::outline_btn(t))
+                        .on_press(Msg::KeepKey),
                 ]
                 .spacing(8)
                 .align_y(Alignment::Center),
             );
-            col = col.push(small(
-                tr!("Make a key on openrouter.ai under Keys. You can give it a spending limit there."),
-                t.muted,
-            ));
         }
+    } else {
+        let typed = !state.typed.trim().is_empty();
+        let mut buttons: Vec<Element<'a, Msg>> = vec![
+            button(text(tr!("Save key")).size(13))
+                .padding([7, 12])
+                .style(theme::primary(t))
+                .on_press_maybe(typed.then_some(Msg::SaveKey))
+                .into(),
+        ];
+        if state.saved.is_some() {
+            buttons.push(
+                button(text(tr!("Cancel")).size(13))
+                    .padding([7, 12])
+                    .style(theme::ghost(t))
+                    .on_press(Msg::CancelEdit)
+                    .into(),
+            );
+        }
+        col = col.push(
+            row![
+                text_input(
+                    tr!("Paste your OpenRouter API key (sk-or-...)"),
+                    &state.typed
+                )
+                .secure(true)
+                .on_input(Msg::KeyTyped)
+                .on_submit(Msg::SaveKey)
+                .size(13)
+                .padding(8)
+                .style(theme::input(t)),
+                row(buttons).spacing(8),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center),
+        );
+        col = col.push(small(
+            tr!("Make a key on openrouter.ai under Keys. You can give it a spending limit there."),
+            t.muted,
+        ));
     }
     match &state.check {
         Check::NotRun => {}
         Check::Running => {
-            col = col.push(small(tr!("Checking the key with OpenRouter..."), t.muted))
+            col = col.push(small(tr!("Checking the key with OpenRouter..."), t.muted));
         }
         Check::Ok(info) => {
             let left = match info.limit_remaining {
@@ -566,7 +563,7 @@ pub fn view<'a>(state: &'a State, settings: &'a Settings, t: Tokens) -> Element<
         }
         match &state.models {
             Models::Loading => {
-                jobs = jobs.push(small(tr!("Loading OpenRouter's model list..."), t.muted))
+                jobs = jobs.push(small(tr!("Loading OpenRouter's model list..."), t.muted));
             }
             Models::Failed(e) => {
                 jobs = jobs.push(

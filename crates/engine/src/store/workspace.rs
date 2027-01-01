@@ -388,8 +388,7 @@ pub fn backups(project_file: &Path) -> Vec<PathBuf> {
 fn sibling(project_file: &Path, suffix: &str) -> PathBuf {
     let name = project_file
         .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
+        .map_or_default(|n| n.to_string_lossy().into_owned());
     project_file.with_file_name(format!("{name}.{suffix}"))
 }
 

@@ -86,8 +86,7 @@ pub(crate) fn mark_worked(exe: &Path) {
 fn failed() -> HashSet<PathBuf> {
     FAILED
         .lock()
-        .map(|f| f.iter().cloned().collect())
-        .unwrap_or_default()
+        .map_or_default(|f| f.iter().cloned().collect())
 }
 
 /// The backends to try, best first, and the CPU, which runs anywhere, last. A computer with no usable graphics card
@@ -182,8 +181,7 @@ pub(crate) fn candidates(name: &str) -> Vec<Candidate> {
 pub(crate) fn chain_from(exe: &Path) -> Vec<Candidate> {
     let name = exe
         .file_stem()
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_default();
+        .map_or_default(|s| s.to_string_lossy().into_owned());
     chain_among(exe, candidates(&name))
 }
 

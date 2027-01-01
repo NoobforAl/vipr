@@ -68,11 +68,11 @@ pub fn acceptable_edit(old: &str, new: &str) -> bool {
 }
 
 /// If this line continues an unfinished sentence, undo a capital the model added.
-pub fn fix_continuation_case(
+pub fn fix_continuation_case<S: std::hash::BuildHasher>(
     prev: &str,
     old: &str,
     new: &str,
-    keep_caps: &HashSet<String>,
+    keep_caps: &HashSet<String, S>,
 ) -> String {
     if prev.is_empty() || old.is_empty() || new.is_empty() {
         return new.to_string();
@@ -117,7 +117,7 @@ mod tests {
             norm_words("Uh, I'm gonna - um - merge it."),
             vec!["i'm", "gonna", "merge", "it"]
         );
-        assert!(norm_words("uh um").is_empty());
+        assert_eq!(norm_words("uh um"), [] as [std::string::String; 0]);
     }
 
     #[test]

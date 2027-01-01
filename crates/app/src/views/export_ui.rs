@@ -91,8 +91,7 @@ pub fn open(
     let cuts = std::fs::read_to_string(job.paths.cuts())
         .ok()
         .and_then(|text| serde_json::from_str::<CutsFile>(&text).ok())
-        .map(|file| cuts::normalize(&file.cuts, duration))
-        .unwrap_or_default();
+        .map_or_default(|file| cuts::normalize(&file.cuts, duration));
     state.languages = crate::player::translation_languages(&job.paths);
     state.options.lang = lang.filter(|code| state.languages.iter().any(|(c, _)| c == code));
     state.cuts = cuts;
@@ -132,8 +131,7 @@ pub fn open_sequence(
         let own = std::fs::read_to_string(item.paths.cuts())
             .ok()
             .and_then(|text| serde_json::from_str::<CutsFile>(&text).ok())
-            .map(|file| cuts::normalize(&file.cuts, *duration))
-            .unwrap_or_default();
+            .map_or_default(|file| cuts::normalize(&file.cuts, *duration));
         all.extend(own.into_iter().map(|c| Cut {
             start: c.start + offset,
             end: c.end + offset,
@@ -442,7 +440,7 @@ fn rgb(c: u32) -> iced::Color {
 }
 
 /// A colour to pick: a small swatch, outlined when chosen.
-fn swatch<'a>(name: &'a str, color: u32, chosen: bool, msg: Msg, t: Tokens) -> Element<'a, Msg> {
+fn swatch(name: &str, color: u32, chosen: bool, msg: Msg, t: Tokens) -> Element<'_, Msg> {
     let fill = container(space())
         .width(18)
         .height(18)

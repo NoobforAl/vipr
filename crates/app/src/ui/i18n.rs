@@ -400,7 +400,7 @@ mod tests {
                         }
                     }
                     // a line continuation: the newline and the next line's indent are not part of the text
-                    Some('\n') | Some('\r') => {
+                    Some('\n' | '\r') => {
                         while chars.peek().is_some_and(|c| c.is_whitespace()) {
                             chars.next();
                         }

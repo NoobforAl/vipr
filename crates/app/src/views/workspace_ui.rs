@@ -190,8 +190,7 @@ pub struct ClipLoad {
 
 fn file_stem(path: &Path) -> String {
     path.file_stem()
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_default()
+        .map_or_default(|s| s.to_string_lossy().into_owned())
 }
 
 fn recent_file() -> Option<PathBuf> {
@@ -527,7 +526,7 @@ impl App {
                 Some(Ok(mut loaded)) => {
                     // the project's idea of where the media is wins over the result folder's
                     if load.media.is_some() {
-                        loaded.media = load.media.clone();
+                        loaded.media.clone_from(&load.media);
                     }
                     self.add_loaded_result(loaded)
                 }
@@ -669,7 +668,7 @@ impl App {
             {
                 let _ = voices.save(&path);
             }
-            open.path = path.clone();
+            open.path.clone_from(&path);
             open.temporary = false;
             if was_temporary {
                 let _ = workspace::remove_temporary(&old, &root);
@@ -719,8 +718,7 @@ impl App {
                     .voices
                     .as_ref()
                     .and_then(|(_, l)| l.voices.iter().find(|v| v.id == id))
-                    .map(|v| v.name.clone())
-                    .unwrap_or_default();
+                    .map_or_default(|v| v.name.clone());
                 self.workspace.voice_edit = Some((id, name));
                 self.workspace.forgetting = None;
                 Task::none()
@@ -956,8 +954,7 @@ impl App {
                         .ws_open()
                         .data
                         .sequence(id)
-                        .map(|s| s.name.clone())
-                        .unwrap_or_default();
+                        .map_or_default(|s| s.name.clone());
                     self.ws_snapshot(tr!("Rename a combination"));
                     self.workspace.renaming = Some(id);
                     self.ws_log(Entry::new(Kind::SequenceChanged, tr!("renamed {old}")));
@@ -986,8 +983,7 @@ impl App {
                     .ws_open()
                     .data
                     .sequence(id)
-                    .map(|s| s.name.clone())
-                    .unwrap_or_default();
+                    .map_or_default(|s| s.name.clone());
                 self.ws_snapshot(tr!("Delete a combination"));
                 if self.ws_open().data.remove_sequence(id) {
                     self.ws_log(Entry::new(Kind::SequenceRemoved, name));
@@ -1033,6 +1029,8 @@ impl App {
     }
 
     /// Keyboard shortcuts for the project. `None` when the key isn't one.
+    // a method like the other pages' key handlers
+    #[allow(clippy::unused_self)]
     pub(crate) fn ws_key(
         &self,
         key: &iced::keyboard::Key,
@@ -1386,8 +1384,7 @@ impl App {
                 .is_some_and(|o| !o.temporary() && &o.path == path);
             let folder = path
                 .parent()
-                .map(|p| crate::clean_separators(&p.display().to_string()))
-                .unwrap_or_default();
+                .map_or_default(|p| crate::clean_separators(&p.display().to_string()));
             let end: Element<'_, Message> = if is_open {
                 container(text(tr!("Open now")).size(12).color(t.accent))
                     .padding([3, 10])
@@ -1491,8 +1488,8 @@ impl App {
                 .voice_edit
                 .as_ref()
                 .filter(|(id, _)| *id == voice.id);
-            let line: Element<'_, Message> = match editing {
-                Some((_, typed)) => row![
+            let line: Element<'_, Message> = if let Some((_, typed)) = editing {
+                row![
                     text_input(tr!("Name"), typed)
                         .on_input(|v| Message::Workspace(Msg::VoiceTyped(v)))
                         .on_submit(Message::Workspace(Msg::VoiceRenameSave))
@@ -1514,66 +1511,65 @@ impl App {
                 ]
                 .spacing(8)
                 .align_y(Alignment::Center)
-                .into(),
-                None => {
-                    let samples = voice.prints.len();
-                    let asking = self.workspace.forgetting == Some(voice.id);
-                    let mut top: Vec<Element<'_, Message>> = vec![
-                        icons::icon(icons::BOOKMARK, 16.0, t.accent),
-                        column![
-                            text(crate::clean_separators(&voice.name))
-                                .size(14)
-                                .font(semibold())
-                                .color(t.text),
-                            text(trn!(
-                                samples,
-                                "Learned from {n} recording",
-                                "Learned from {n} recordings"
-                            ))
-                            .size(12)
-                            .color(t.muted),
-                        ]
-                        .spacing(2)
-                        .width(Length::Fill)
+                .into()
+            } else {
+                let samples = voice.prints.len();
+                let asking = self.workspace.forgetting == Some(voice.id);
+                let mut top: Vec<Element<'_, Message>> = vec![
+                    icons::icon(icons::BOOKMARK, 16.0, t.accent),
+                    column![
+                        text(crate::clean_separators(&voice.name))
+                            .size(14)
+                            .font(semibold())
+                            .color(t.text),
+                        text(trn!(
+                            samples,
+                            "Learned from {n} recording",
+                            "Learned from {n} recordings"
+                        ))
+                        .size(12)
+                        .color(t.muted),
+                    ]
+                    .spacing(2)
+                    .width(Length::Fill)
+                    .into(),
+                    button(text(tr!("Rename")).size(13))
+                        .padding([7, 12])
+                        .style(theme::outline_btn(t))
+                        .on_press(Message::Workspace(Msg::VoiceRename(voice.id)))
                         .into(),
-                        button(text(tr!("Rename")).size(13))
+                ];
+                if !asking {
+                    top.push(
+                        button(text(tr!("Forget")).size(13))
                             .padding([7, 12])
                             .style(theme::outline_btn(t))
-                            .on_press(Message::Workspace(Msg::VoiceRename(voice.id)))
+                            .on_press(Message::Workspace(Msg::VoiceForgetAsk(voice.id)))
                             .into(),
-                    ];
-                    if !asking {
-                        top.push(
+                    );
+                }
+                let mut line = column![row(top).spacing(12).align_y(Alignment::Center)];
+                if asking {
+                    line = line.push(
+                        row![
+                            text(tr!("Forget this voice?"))
+                                .size(13)
+                                .color(t.text)
+                                .width(Length::Fill),
                             button(text(tr!("Forget")).size(13))
                                 .padding([7, 12])
+                                .style(theme::primary(t))
+                                .on_press(Message::Workspace(Msg::VoiceForget(voice.id))),
+                            button(text(tr!("Keep")).size(13))
+                                .padding([7, 12])
                                 .style(theme::outline_btn(t))
-                                .on_press(Message::Workspace(Msg::VoiceForgetAsk(voice.id)))
-                                .into(),
-                        );
-                    }
-                    let mut line = column![row(top).spacing(12).align_y(Alignment::Center)];
-                    if asking {
-                        line = line.push(
-                            row![
-                                text(tr!("Forget this voice?"))
-                                    .size(13)
-                                    .color(t.text)
-                                    .width(Length::Fill),
-                                button(text(tr!("Forget")).size(13))
-                                    .padding([7, 12])
-                                    .style(theme::primary(t))
-                                    .on_press(Message::Workspace(Msg::VoiceForget(voice.id))),
-                                button(text(tr!("Keep")).size(13))
-                                    .padding([7, 12])
-                                    .style(theme::outline_btn(t))
-                                    .on_press(Message::Workspace(Msg::VoiceForgetKeep)),
-                            ]
-                            .spacing(8)
-                            .align_y(Alignment::Center),
-                        );
-                    }
-                    line.spacing(8).into()
+                                .on_press(Message::Workspace(Msg::VoiceForgetKeep)),
+                        ]
+                        .spacing(8)
+                        .align_y(Alignment::Center),
+                    );
                 }
+                line.spacing(8).into()
             };
             list = list.push(
                 container(line)
@@ -1629,8 +1625,7 @@ impl App {
                 .ws_open()
                 .data
                 .sequence(id)
-                .map(|s| s.name.clone())
-                .unwrap_or_default();
+                .map_or_default(|s| s.name.clone());
             self.ws_log(Entry::new(Kind::SequenceChanged, name));
             self.ws_persist();
         }
@@ -1644,7 +1639,10 @@ impl App {
         seq.items
             .iter()
             .map(|clip| {
-                let title = open.data.clip(*clip).map(|c| c.title()).unwrap_or_default();
+                let title = open
+                    .data
+                    .clip(*clip)
+                    .map_or_default(engine::workspace::Clip::title);
                 self.jobs
                     .iter()
                     .find(|j| {
@@ -1792,7 +1790,9 @@ impl App {
             .spacing(6);
             let mut length = 0.0;
             for (at, clip) in seq.items.iter().enumerate() {
-                let title = data.clip(*clip).map(|c| c.title()).unwrap_or_default();
+                let title = data
+                    .clip(*clip)
+                    .map_or_default(engine::workspace::Clip::title);
                 let job = self.jobs.iter().find(|j| j.clip == Some(*clip));
                 let state = match job.map(|j| (&j.state, j.transcript.as_ref())) {
                     Some((JobState::Done, Some(t))) => {
@@ -1973,7 +1973,7 @@ async fn save_project_as(name: String) -> Option<PathBuf> {
 }
 
 /// What a section says when it has nothing to show yet: a quiet card with a mark, instead of a bare line of text.
-fn empty_state<'a>(message: &'a str, t: Tokens) -> Element<'a, Message> {
+fn empty_state(message: &str, t: Tokens) -> Element<'_, Message> {
     container(
         row![
             icons::icon(icons::INFO, 16.0, t.faint),
@@ -2112,7 +2112,11 @@ mod tests {
         saver::wait();
         assert_eq!(app.ws_title().as_deref(), Some("Meeting"));
         let saved = Workspace::load(&file).unwrap();
-        let names: Vec<String> = saved.clips.iter().map(|c| c.title()).collect();
+        let names: Vec<String> = saved
+            .clips
+            .iter()
+            .map(engine::workspace::Clip::title)
+            .collect();
         assert_eq!(names, ["b.mp4", "a.mp4"]);
         assert!(app.ws_before_close().is_none());
 

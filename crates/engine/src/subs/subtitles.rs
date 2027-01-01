@@ -4,6 +4,7 @@
 //! screen). Limits are configurable; the defaults follow common broadcast guidance
 //! (42 characters per line, 2 lines, 1 to 7 seconds, about 20 characters per second).
 
+use std::fmt::Write as _;
 use unicode_bidi::{BidiClass, bidi_class};
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -180,19 +181,16 @@ fn fill_lines(text: &str, limit: usize, max_lines: usize, at_spaces: bool) -> Ve
                 used = 0;
                 continue;
             }
-            match current.rfind(' ').filter(|_| at_spaces) {
-                Some(space) => {
-                    let tail = current.split_off(space);
-                    lines.push(std::mem::replace(
-                        &mut current,
-                        tail.trim_start_matches(' ').to_string(),
-                    ));
-                    used = display_width(&current);
-                }
-                None => {
-                    lines.push(std::mem::take(&mut current));
-                    used = 0;
-                }
+            if let Some(space) = current.rfind(' ').filter(|_| at_spaces) {
+                let tail = current.split_off(space);
+                lines.push(std::mem::replace(
+                    &mut current,
+                    tail.trim_start_matches(' ').to_string(),
+                ));
+                used = display_width(&current);
+            } else {
+                lines.push(std::mem::take(&mut current));
+                used = 0;
             }
         }
         current.push_str(g);
@@ -424,13 +422,14 @@ fn stamp(seconds: f64, comma: bool) -> String {
 pub fn to_srt(cues: &[Cue]) -> String {
     let mut out = String::new();
     for (n, c) in cues.iter().enumerate() {
-        out.push_str(&format!(
+        let _ = write!(
+            out,
             "{}\n{} --> {}\n{}\n\n",
             n + 1,
             stamp(c.start, true),
             stamp(c.end, true),
             c.text
-        ));
+        );
     }
     out
 }
@@ -438,12 +437,13 @@ pub fn to_srt(cues: &[Cue]) -> String {
 pub fn to_vtt(cues: &[Cue]) -> String {
     let mut out = String::from("WEBVTT\n\n");
     for c in cues {
-        out.push_str(&format!(
+        let _ = write!(
+            out,
             "{} --> {}\n{}\n\n",
             stamp(c.start, false),
             stamp(c.end, false),
             escape_vtt(&c.text)
-        ));
+        );
     }
     out
 }

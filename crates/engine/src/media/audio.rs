@@ -73,7 +73,10 @@ type MonoSink<'a> = dyn FnMut(u32, usize, &[f32]) -> Result<()> + 'a;
 /// resamples as it goes keeps memory flat however long the file is.
 fn decode_mono_each(path: &Path, sink: &mut MonoSink<'_>) -> Result<u32> {
     let file = File::open(path).map_err(io_err(path))?;
-    let mss = MediaSourceStream::new(Box::new(file), Default::default());
+    let mss = MediaSourceStream::new(
+        Box::new(file),
+        symphonia::core::io::MediaSourceStreamOptions::default(),
+    );
 
     let mut hint = Hint::new();
     if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
@@ -126,8 +129,7 @@ fn decode_mono_each(path: &Path, sink: &mut MonoSink<'_>) -> Result<u32> {
     loop {
         let packet = match format.next_packet() {
             Ok(Some(p)) => p,
-            Ok(None) => break,
-            Err(SymError::ResetRequired) => break,
+            Ok(None) | Err(SymError::ResetRequired) => break,
             Err(e) => return Err(audio_err(path, format!("read error ({e})"))),
         };
         if packet.track_id != track_id {
@@ -163,7 +165,7 @@ fn decode_mono_each(path: &Path, sink: &mut MonoSink<'_>) -> Result<u32> {
                 }
             }
             // a damaged packet is skipped; too many means the file is unusable
-            Err(SymError::DecodeError(_)) | Err(SymError::IoError(_)) => {
+            Err(SymError::DecodeError(_) | SymError::IoError(_)) => {
                 skipped += 1;
                 if skipped > 200 {
                     return Err(audio_err(path, "too many damaged audio packets"));
@@ -228,7 +230,8 @@ impl MonoResampler {
                 f.input_frames_max(),
             )
         });
-        let expected_out = (expected_input as u128 * to as u128 / from.max(1) as u128) as usize;
+        let expected_out =
+            (expected_input as u128 * u128::from(to) / u128::from(from.max(1))) as usize;
         Ok(Self {
             fft,
             pending: Vec::with_capacity(pending_len * 2),
@@ -262,7 +265,10 @@ impl MonoResampler {
             self.pending.clear();
         }
         loop {
-            let need = self.fft.as_ref().map_or(0, |f| f.input_frames_next());
+            let need = self
+                .fft
+                .as_ref()
+                .map_or(0, rubato::Resampler::input_frames_next);
             if input.len() < need {
                 break;
             }
@@ -352,7 +358,10 @@ fn native_can_read(path: &Path) -> bool {
     let Ok(file) = File::open(path) else {
         return false;
     };
-    let mss = MediaSourceStream::new(Box::new(file), Default::default());
+    let mss = MediaSourceStream::new(
+        Box::new(file),
+        symphonia::core::io::MediaSourceStreamOptions::default(),
+    );
     let mut hint = Hint::new();
     if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
         hint.with_extension(ext);
@@ -395,9 +404,8 @@ fn native_can_read(path: &Path) -> bool {
 /// Check a file before it goes into the queue, with the built-in decoders only: the app asks FFmpeg about a file
 /// this turns down. Reads only a little of the file, but may touch the disk, so call it off the UI thread.
 pub fn probe_media(path: &Path) -> Probe {
-    let meta = match std::fs::metadata(path) {
-        Ok(m) => m,
-        Err(_) => return Probe::Invalid("cannot be opened".into()),
+    let Ok(meta) = std::fs::metadata(path) else {
+        return Probe::Invalid("cannot be opened".into());
     };
     if meta.is_dir() {
         return Probe::Invalid("is a folder, not a file".into());
@@ -462,9 +470,11 @@ pub fn write_wav_f32_16k(path: &Path, samples: &[f32]) -> Result<()> {
         for s in samples {
             w.write_all(&s.to_le_bytes())?;
         }
-        w.into_inner().map_err(|e| e.into_error())?.sync_all()
+        w.into_inner()
+            .map_err(std::io::IntoInnerError::into_error)?
+            .sync_all()
     };
-    if let Err(e) = write().and_then(|_| std::fs::rename(&tmp, path)) {
+    if let Err(e) = write().and_then(|()| std::fs::rename(&tmp, path)) {
         let _ = std::fs::remove_file(&tmp);
         return Err(io_err(path)(e));
     }

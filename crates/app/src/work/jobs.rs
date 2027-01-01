@@ -297,8 +297,7 @@ fn finished_out(finished: Finished) -> (Task<Msg>, Out) {
         } => {
             let name = path
                 .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_default();
+                .map_or_default(|n| n.to_string_lossy().into_owned());
             let bytes = std::fs::metadata(&path).map_or(0, |m| m.len());
             let record = Entry::new(Change::Exported, name.clone())
                 .metric("bytes", bytes as f64)
@@ -487,8 +486,7 @@ const TRANSLATE_ONLY_FILES: [&str; 4] = ["translategemma", "hy-mt", "hunyuan-mt"
 fn model_id(model: &Path, registry: Option<&Registry>) -> Result<String, String> {
     let file = model
         .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
+        .map_or_default(|n| n.to_string_lossy().into_owned());
     let entry = registry.and_then(|r| r.models.iter().find(|m| m.file_name() == file));
     let lower = file.to_lowercase();
     if entry.is_some_and(|m| !m.has_role(Role::Llm))
@@ -511,8 +509,7 @@ fn translate_model(
 ) -> Result<(String, PromptStyle), String> {
     let file = model
         .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
+        .map_or_default(|n| n.to_string_lossy().into_owned());
     let entry = registry.and_then(|r| r.models.iter().find(|m| m.file_name() == file));
     let style = match entry {
         Some(m) => m.prompt_style(),
@@ -584,9 +581,7 @@ fn call_worker(
 }
 
 fn glossary_args(glossary: Option<&Path>) -> Vec<String> {
-    glossary
-        .map(|g| vec!["--glossary".to_string(), pipeline::s(g)])
-        .unwrap_or_default()
+    glossary.map_or_default(|g| vec!["--glossary".to_string(), pipeline::s(g)])
 }
 
 fn load_error(what: &str, e: engine::Error) -> String {
@@ -762,7 +757,7 @@ fn export_sequence(
         // an unreadable file has nothing in it, which the checks below tell apart
         let probe = match options.kind {
             Kind::Video | Kind::Audio => media::probe(&item.media).unwrap_or_default(),
-            _ => Default::default(),
+            Kind::Subtitles => media::Probe::default(),
         };
         parts.push(SeqPart {
             input: SeqInput {
@@ -999,7 +994,7 @@ fn translate(
         target: target.to_string(),
         cues: cues.clone(),
         profile_prompt: profile_prompt(profile),
-        glossary: profile.map(|p| p.glossary.clone()).unwrap_or_default(),
+        glossary: profile.map_or_default(|p| p.glossary.clone()),
         hints: Vec::new(),
     };
     fsio::save_json(&input_path, &input).map_err(|e| e.to_string())?;
@@ -1228,7 +1223,7 @@ fn judge(
         version: VERSION,
         rows,
         profile_prompt: profile_prompt(profile),
-        glossary: profile.map(|p| p.glossary.clone()).unwrap_or_default(),
+        glossary: profile.map_or_default(|p| p.glossary.clone()),
         hints: Vec::new(),
     };
     fsio::save_json(&input_path, &input).map_err(|e| e.to_string())?;
@@ -1333,8 +1328,7 @@ fn find_result(path: &Path) -> Result<ProjectPaths, String> {
     }
     let name = path
         .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
+        .map_or_default(|n| n.to_string_lossy().into_owned());
     let stem = name
         .strip_suffix(".project.json")
         .or_else(|| name.strip_suffix(".json"))
@@ -1389,6 +1383,8 @@ fn find_media(paths: &ProjectPaths, transcript: &Transcript) -> Option<PathBuf> 
 
 #[cfg(test)]
 mod tests {
+    use std::fmt::Write as _;
+
     use engine::project::{CueFlag, TranslateStats, UserPick};
 
     use super::*;
@@ -1432,7 +1428,7 @@ mod tests {
     fn clip(out: &Path, seconds: u32, size: &str, fps: u32, sound: bool) {
         let mut graph = format!("testsrc2=size={size}:rate={fps}:duration={seconds}[v]");
         if sound {
-            graph.push_str(&format!(";sine=frequency=440:duration={seconds}[a]"));
+            let _ = write!(graph, ";sine=frequency=440:duration={seconds}[a]");
         }
         let job = media::Job::Export(media::Export {
             inputs: Vec::new(),

@@ -108,9 +108,9 @@ impl Shape {
                     // SAFETY: a zeroed layout is valid to fill in
                     unsafe {
                         let mut default: ffi::AVChannelLayout = std::mem::zeroed();
-                        ffi::av_channel_layout_default(&mut default, par.ch_layout.nb_channels);
+                        ffi::av_channel_layout_default(&raw mut default, par.ch_layout.nb_channels);
                         layout = describe_layout(&default);
-                        ffi::av_channel_layout_uninit(&mut default);
+                        ffi::av_channel_layout_uninit(&raw mut default);
                     }
                 }
                 Ok(Shape::Audio {
@@ -220,7 +220,7 @@ unsafe impl Send for Graph {}
 impl Drop for Graph {
     fn drop(&mut self) {
         // SAFETY: freed once, with every filter in it
-        unsafe { ffi::avfilter_graph_free(&mut self.ptr) }
+        unsafe { ffi::avfilter_graph_free(&raw mut self.ptr) }
     }
 }
 
@@ -330,11 +330,11 @@ impl Graph {
                     (*par).sample_rate = *rate;
                     (*par).format = *format;
                     let layout = ff::cstring(layout)?;
-                    ffi::av_channel_layout_from_string(&mut (*par).ch_layout, layout.as_ptr());
+                    ffi::av_channel_layout_from_string(&raw mut (*par).ch_layout, layout.as_ptr());
                 }
             }
             let code = ffi::av_buffersrc_parameters_set(context, par);
-            ffi::av_channel_layout_uninit(&mut (*par).ch_layout);
+            ffi::av_channel_layout_uninit(&raw mut (*par).ch_layout);
             ffi::av_free(par.cast());
             ff::check(code, "Error setting up a filter input")?;
             ff::check(
@@ -353,6 +353,8 @@ impl Graph {
         self.filter(name, &[])
     }
 
+    // a method, so the graph the filters belong to is borrowed while they are joined
+    #[allow(clippy::unused_self)]
     pub(crate) fn link(
         &mut self,
         from: *mut ffi::AVFilterContext,
@@ -409,7 +411,7 @@ impl Graph {
             // the steps of `avfilter_graph_parse2`, with a stop to add options before the filters start
             let mut segment = ptr::null_mut();
             let mut code =
-                ffi::avfilter_graph_segment_parse(self.ptr, text.as_ptr(), 0, &mut segment);
+                ffi::avfilter_graph_segment_parse(self.ptr, text.as_ptr(), 0, &raw mut segment);
             if code >= 0 {
                 code = ffi::avfilter_graph_segment_create_filters(segment, 0);
             }
@@ -417,9 +419,14 @@ impl Graph {
                 if let Some(size) = &size {
                     draw_for(&*segment, size);
                 }
-                code = ffi::avfilter_graph_segment_apply(segment, 0, &mut inputs, &mut outputs);
+                code = ffi::avfilter_graph_segment_apply(
+                    segment,
+                    0,
+                    &raw mut inputs,
+                    &raw mut outputs,
+                );
             }
-            ffi::avfilter_graph_segment_free(&mut segment);
+            ffi::avfilter_graph_segment_free(&raw mut segment);
             let collect = |mut at: *mut ffi::AVFilterInOut| {
                 let mut pads = Vec::new();
                 while !at.is_null() {
@@ -433,8 +440,8 @@ impl Graph {
                 pads
             };
             let found = (collect(inputs), collect(outputs));
-            ffi::avfilter_inout_free(&mut inputs);
-            ffi::avfilter_inout_free(&mut outputs);
+            ffi::avfilter_inout_free(&raw mut inputs);
+            ffi::avfilter_inout_free(&raw mut outputs);
             ff::check(
                 code,
                 &format!("Error parsing the filter graph '{description}'"),
@@ -481,6 +488,8 @@ impl Graph {
 
     /// Hand a frame to a source; the frame stays usable. A source that no longer takes frames (its part of the
     /// graph is finished) is not an error.
+    // a method, so the graph the pointer belongs to is borrowed while it is used
+    #[allow(clippy::unused_self)]
     pub(crate) fn push(&mut self, source: *mut ffi::AVFilterContext, frame: &Frame) -> Result<()> {
         // SAFETY: a source of this graph; KEEP_REF leaves our frame alone
         let code = unsafe {
@@ -497,6 +506,8 @@ impl Graph {
     }
 
     /// No more frames for this source. `end` is the time the last one stops at, when known.
+    // a method, so the graph the pointer belongs to is borrowed while it is used
+    #[allow(clippy::unused_self)]
     pub(crate) fn close(&mut self, source: *mut ffi::AVFilterContext, end: Option<i64>) {
         // SAFETY: a source of this graph
         unsafe {
@@ -505,6 +516,8 @@ impl Graph {
     }
 
     /// Frames this source was asked for and didn't have: the input to read next.
+    // a method, so the graph the pointer belongs to is borrowed while it is used
+    #[allow(clippy::unused_self)]
     pub(crate) fn wanted(&self, source: *mut ffi::AVFilterContext) -> u32 {
         // SAFETY: a source of this graph
         unsafe { ffi::av_buffersrc_get_nb_failed_requests(source) }
@@ -525,6 +538,8 @@ impl Graph {
     }
 
     /// Take a frame from a sink. With `drive`, the graph is run for it; without, only what is there.
+    // a method, so the graph the pointer belongs to is borrowed while it is used
+    #[allow(clippy::unused_self)]
     pub(crate) fn pull(
         &mut self,
         sink: *mut ffi::AVFilterContext,
@@ -611,7 +626,7 @@ unsafe fn draw_for(segment: &ffi::AVFilterGraphSegment, size: &CStr) {
                 let name = ff::string((*(*filter.filter).filter).name);
                 if matches!(name.as_deref(), Some("subtitles" | "ass")) {
                     ffi::av_dict_set(
-                        &mut filter.opts,
+                        &raw mut filter.opts,
                         c"original_size".as_ptr(),
                         size.as_ptr(),
                         ffi::AV_DICT_DONT_OVERWRITE as c_int,

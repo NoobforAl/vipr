@@ -26,3 +26,6 @@ wgpu = { version = "27.0.1", default-features = false, optional = true, features
 name = "detect"
 path = "src/main.rs"
 required-features = ["probe"]
+
+[lints]
+workspace = true

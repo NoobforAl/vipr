@@ -44,7 +44,7 @@ impl Drop for Converter {
         unsafe {
             ffi::sws_freeContext(self.scale);
             if let Some((.., mut context)) = self.resample.take() {
-                ffi::swr_free(&mut context);
+                ffi::swr_free(&raw mut context);
             }
         }
     }
@@ -98,7 +98,7 @@ impl Converter {
                         .is_none_or(|r| (r.0, r.1, &r.2) != (input.0, input.1, &input.2))
                     {
                         if let Some((.., mut old)) = self.resample.take() {
-                            ffi::swr_free(&mut old);
+                            ffi::swr_free(&raw mut old);
                         }
                         self.resample = Some((input.0, input.1, input.2, ffi::swr_alloc()));
                     }
@@ -106,7 +106,7 @@ impl Converter {
                     out.sample_rate = *rate;
                     out.format = *format;
                     let layout = ff::cstring(layout)?;
-                    ffi::av_channel_layout_from_string(&mut out.ch_layout, layout.as_ptr());
+                    ffi::av_channel_layout_from_string(&raw mut out.ch_layout, layout.as_ptr());
                     ff::check(
                         ffi::swr_convert_frame(context, out.as_ptr(), frame.as_ptr()),
                         "Error converting changed sound",
@@ -492,8 +492,8 @@ impl Subtitles {
             let code = unsafe {
                 ffi::avcodec_decode_subtitle2(
                     decoder.as_ptr(),
-                    &mut subtitle,
-                    &mut got,
+                    &raw mut subtitle,
+                    &raw mut got,
                     packet.as_ptr(),
                 )
             };
@@ -522,11 +522,11 @@ impl Subtitles {
                     encoder.as_ptr(),
                     buffer.as_mut_ptr(),
                     buffer.len() as c_int,
-                    &subtitle,
+                    &raw const subtitle,
                 )
             };
             // SAFETY: filled by the decoder
-            unsafe { ffi::avsubtitle_free(&mut subtitle) };
+            unsafe { ffi::avsubtitle_free(&raw mut subtitle) };
             let size = ff::check(size, "Error encoding subtitles")?;
             let mut out = Packet::new();
             // SAFETY: a new packet of `size` bytes, filled from the buffer
@@ -641,16 +641,15 @@ pub(crate) fn export(job: &Export, cancel: &Cancel, progress: &mut dyn FnMut(f64
                 ptr::null_mut(),
             )
         };
-        let (shape, time_base) = match &first {
-            Some(frame) => (Shape::of(frame, kind, rate), frame.time_base),
-            None => {
-                let shape = Shape::of_stream(info, kind)?;
-                let time_base = match &shape {
-                    Shape::Audio { rate, .. } => rational(1, *rate),
-                    Shape::Video { .. } => info.time_base,
-                };
-                (shape, time_base)
-            }
+        let (shape, time_base) = if let Some(frame) = &first {
+            (Shape::of(frame, kind, rate), frame.time_base)
+        } else {
+            let shape = Shape::of_stream(info, kind)?;
+            let time_base = match &shape {
+                Shape::Audio { rate, .. } => rational(1, *rate),
+                Shape::Video { .. } => info.time_base,
+            };
+            (shape, time_base)
         };
         let before = match kind {
             Kind::Video => {
@@ -751,7 +750,7 @@ pub(crate) fn export(job: &Export, cancel: &Cancel, progress: &mut dyn FnMut(f64
                         graph::sample_format(ffi::av_buffersink_get_format(filter));
                     encoder.sample_rate = ffi::av_buffersink_get_sample_rate(filter);
                     ff::check(
-                        ffi::av_buffersink_get_ch_layout(filter, &mut encoder.ch_layout),
+                        ffi::av_buffersink_get_ch_layout(filter, &raw mut encoder.ch_layout),
                         "Error reading the channel layout",
                     )?;
                 }

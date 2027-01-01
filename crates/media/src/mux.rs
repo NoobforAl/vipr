@@ -30,7 +30,14 @@ unsafe fn supported<'a, T>(codec: *const ffi::AVCodec, config: ffi::AVCodecConfi
     let mut count: c_int = 0;
     // SAFETY: the list is static data of the encoder
     let code = unsafe {
-        ffi::avcodec_get_supported_config(ptr::null(), codec, config, 0, &mut list, &mut count)
+        ffi::avcodec_get_supported_config(
+            ptr::null(),
+            codec,
+            config,
+            0,
+            &raw mut list,
+            &raw mut count,
+        )
     };
     if code < 0 || list.is_null() {
         return &[];
@@ -138,7 +145,7 @@ impl Drop for Muxer {
         unsafe {
             if !self.context.is_null() {
                 if (*(*self.context).oformat).flags & ffi::AVFMT_NOFILE as c_int == 0 {
-                    ffi::avio_closep(&mut (*self.context).pb);
+                    ffi::avio_closep(&raw mut (*self.context).pb);
                 }
                 ffi::avformat_free_context(self.context);
             }
@@ -155,7 +162,7 @@ impl Muxer {
         // SAFETY: terminated strings; the context is freed in Drop
         let code = unsafe {
             ffi::avformat_alloc_output_context2(
-                &mut context,
+                &raw mut context,
                 ptr::null(),
                 format_c.as_ptr(),
                 url.as_ptr(),
@@ -215,9 +222,9 @@ impl Muxer {
         // SAFETY: `index` came from `add_stream`
         unsafe {
             let stream = *self.get().streams.add(index);
-            ffi::av_dict_copy(&mut (*stream).metadata, source.metadata, 0);
+            ffi::av_dict_copy(&raw mut (*stream).metadata, source.metadata, 0);
             for key in [c"encoder", c"rotate"] {
-                ffi::av_dict_set(&mut (*stream).metadata, key.as_ptr(), ptr::null(), 0);
+                ffi::av_dict_set(&raw mut (*stream).metadata, key.as_ptr(), ptr::null(), 0);
             }
             (*stream).disposition = source.disposition;
         }
@@ -228,7 +235,7 @@ impl Muxer {
         // SAFETY: our context's dictionary
         unsafe {
             ffi::av_dict_copy(
-                &mut (*self.context).metadata,
+                &raw mut (*self.context).metadata,
                 source,
                 ffi::AV_DICT_DONT_OVERWRITE as c_int,
             );
@@ -262,7 +269,7 @@ impl Muxer {
             (*chapter).time_base = time_base;
             (*chapter).start = start;
             (*chapter).end = end;
-            ffi::av_dict_copy(&mut (*chapter).metadata, tags, 0);
+            ffi::av_dict_copy(&raw mut (*chapter).metadata, tags, 0);
             *table.add(count) = chapter;
             (*self.context).nb_chapters = (count + 1) as c_uint;
         }
@@ -276,7 +283,7 @@ impl Muxer {
         unsafe {
             if self.flags() & ffi::AVFMT_NOFILE as c_int == 0 {
                 let code = ffi::avio_open2(
-                    &mut (*self.context).pb,
+                    &raw mut (*self.context).pb,
                     url.as_ptr(),
                     ffi::AVIO_FLAG_WRITE as c_int,
                     ptr::null(),
@@ -368,7 +375,7 @@ impl Muxer {
                 let failed = if pb.is_null() { 0 } else { (*pb).error };
                 ff::check(failed, "Error writing to the output file")?;
                 ff::check(
-                    ffi::avio_closep(&mut (*self.context).pb),
+                    ffi::avio_closep(&raw mut (*self.context).pb),
                     "Error closing the output file",
                 )?;
             }

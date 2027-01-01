@@ -30,3 +30,35 @@ publish = false
 [profile.release]
 lto = "thin"
 codegen-units = 4
+
+# The strict Clippy set, for every crate (each says `lints.workspace = true`). What is switched off below is style
+# that does not suit this code; the rest must stay clean (`make lint`, and CI).
+[workspace.lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+# sound, pictures and times are turned between integers and floats all the time, within ranges that fit
+cast_precision_loss = "allow"
+cast_possible_truncation = "allow"
+cast_possible_wrap = "allow"
+cast_sign_loss = "allow"
+# nothing here is a library for others: every function would need the attribute or the section
+must_use_candidate = "allow"
+return_self_not_must_use = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+# a screen is one long description of what is on it
+too_many_lines = "allow"
+# the short names of sound and picture code (x, y, w, h, i, n)
+similar_names = "allow"
+many_single_char_names = "allow"
+struct_excessive_bools = "allow"
+struct_field_names = "allow"
+# `assert!(x.is_empty())` says what is meant; the comparison with a typed empty array it asks for does not
+assert_is_empty = "allow"
+# colours (0x2b6bea) and published constants read best written as they are
+unreadable_literal = "allow"
+# arms that happen to do the same thing are listed where they belong
+match_same_arms = "allow"
+# thread entry points, callbacks and builders take what they are given
+needless_pass_by_value = "allow"
+# the colour tokens are a plain `Copy` value that every view takes
+large_types_passed_by_value = "allow"

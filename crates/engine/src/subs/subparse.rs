@@ -333,12 +333,11 @@ fn strip_markup(line: &str) -> String {
         } else {
             None
         };
-        match close {
-            Some(end) => rest = &tail[end + 1..],
-            None => {
-                out.push_str(&tail[..1]);
-                rest = &tail[1..];
-            }
+        if let Some(end) = close {
+            rest = &tail[end + 1..];
+        } else {
+            out.push_str(&tail[..1]);
+            rest = &tail[1..];
         }
     }
     out.push_str(rest);
@@ -383,15 +382,12 @@ fn decode_entities(line: &str) -> String {
     while let Some(pos) = rest.find('&') {
         out.push_str(&rest[..pos]);
         let tail = &rest[pos..];
-        match ENTITIES.iter().find(|(from, _)| tail.starts_with(from)) {
-            Some((from, to)) => {
-                out.push_str(to);
-                rest = &tail[from.len()..];
-            }
-            None => {
-                out.push('&');
-                rest = &tail[1..];
-            }
+        if let Some((from, to)) = ENTITIES.iter().find(|(from, _)| tail.starts_with(from)) {
+            out.push_str(to);
+            rest = &tail[from.len()..];
+        } else {
+            out.push('&');
+            rest = &tail[1..];
         }
     }
     out.push_str(rest);

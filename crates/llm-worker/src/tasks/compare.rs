@@ -41,18 +41,15 @@ pub fn compare(
     let mut judged: HashMap<u64, AiPick> = HashMap::new();
     let mut pending: Vec<&CompareInRow> = Vec::new();
     for row in &input.rows {
-        match guards::local_pick(Some(&row.a), Some(&row.b)) {
-            Some(pick) => {
-                judged.insert(row.id, pick);
-            }
-            None => {
-                let tokens = chat.count_tokens(&sanitize_untrusted(&row.a))
-                    + chat.count_tokens(&sanitize_untrusted(&row.b));
-                if tokens > MAX_ROW_TOKENS {
-                    judged.insert(row.id, failed());
-                } else {
-                    pending.push(row);
-                }
+        if let Some(pick) = guards::local_pick(Some(&row.a), Some(&row.b)) {
+            judged.insert(row.id, pick);
+        } else {
+            let tokens = chat.count_tokens(&sanitize_untrusted(&row.a))
+                + chat.count_tokens(&sanitize_untrusted(&row.b));
+            if tokens > MAX_ROW_TOKENS {
+                judged.insert(row.id, failed());
+            } else {
+                pending.push(row);
             }
         }
     }
@@ -404,7 +401,10 @@ mod tests {
         let job: Vec<CompareInRow> = (1..=8).map(|i| row(i, &side, &other)).collect();
         let mut chat = FitContext::new(mock(|u| Ok(all_a(u))), 1024);
         let out = compare(&mut chat, &input(job), &mut |_, _| {}).unwrap();
-        assert!(chat.chat.asked.is_empty());
+        assert_eq!(
+            chat.chat.asked,
+            [] as [(std::string::String, std::string::String); 0]
+        );
         assert_eq!(out.stats.failed, 8);
 
         // and with room for a few at a time, the chunk splits until they fit
@@ -420,6 +420,9 @@ mod tests {
         let mut chat = mock(|u| Ok(all_a(u)));
         let job = input(vec![row(1, "a", "b"), row(1, "c", "d")]);
         assert!(compare(&mut chat, &job, &mut |_, _| {}).is_err());
-        assert!(chat.asked.is_empty());
+        assert_eq!(
+            chat.asked,
+            [] as [(std::string::String, std::string::String); 0]
+        );
     }
 }

@@ -60,9 +60,9 @@ pub fn probe(path: &Path) -> Result<Probe> {
             .into_iter()
             .find(|r| ff::valid(*r))
             .map(|r| seconds(1, r));
-        out.rotation = stream_matrix(stream)
-            .map(|m| (clockwise_degrees(&m).round() as i64).rem_euclid(360) as u32)
-            .unwrap_or(0);
+        out.rotation = stream_matrix(stream).map_or(0, |m| {
+            (clockwise_degrees(&m).round() as i64).rem_euclid(360) as u32
+        });
         if out.rotation % 180 == 90 {
             std::mem::swap(&mut out.width, &mut out.height);
         }

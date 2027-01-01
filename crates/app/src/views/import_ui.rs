@@ -291,8 +291,7 @@ fn read_file(state: &mut State, path: PathBuf) -> Task<Msg> {
     let generation = state.generation;
     let name = path
         .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
+        .map_or_default(|n| n.to_string_lossy().into_owned());
     Task::perform(
         on_thread(move || read_limited(&path, MAX_FILE_BYTES).map(Arc::new)),
         move |result| Msg::FileRead {
@@ -447,8 +446,7 @@ fn base_slug(source_name: Option<&str>) -> String {
     };
     let stem = Path::new(name)
         .file_stem()
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_default();
+        .map_or_default(|s| s.to_string_lossy().into_owned());
     let mut slug = String::new();
     for c in stem.chars() {
         if c.is_ascii_alphanumeric() {
@@ -473,7 +471,7 @@ fn unique_slug(base: &str, taken: impl Fn(&str) -> bool) -> String {
     if !taken(base) {
         return base.to_string();
     }
-    (2u32..)
+    (2u32..=u32::MAX)
         .map(|n| format!("{base}-{n}"))
         .find(|slug| !taken(slug))
         .unwrap_or_else(|| base.to_string())

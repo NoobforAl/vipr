@@ -1,6 +1,7 @@
 //! Benchmarks for the engine's hot paths: resampling decoded audio and reading subtitle files.
 //! Run with `cargo bench -p engine` (or `make bench`).
 
+use std::fmt::Write as _;
 use std::hint::black_box;
 
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
@@ -27,10 +28,10 @@ fn resample(c: &mut Criterion) {
                     rs.push(packet).unwrap();
                 }
                 black_box(rs.finish().unwrap())
-            })
+            });
         });
         g.bench_with_input(BenchmarkId::new("whole", rate), &input, |b, input| {
-            b.iter(|| black_box(resample_mono(input.clone(), rate, 16_000).unwrap()))
+            b.iter(|| black_box(resample_mono(input.clone(), rate, 16_000).unwrap()));
         });
     }
     g.finish();
@@ -41,7 +42,8 @@ fn subtitles(c: &mut Criterion) {
     let mut srt = String::new();
     for i in 0..2400u32 {
         let (a, b) = (i * 3, i * 3 + 2);
-        srt.push_str(&format!(
+        let _ = write!(
+            srt,
             "{}\n{:02}:{:02}:{:02},000 --> {:02}:{:02}:{:02},500\nSpeaker {}: line {i} of what was said,\nand a second line.\n\n",
             i + 1,
             a / 3600,
@@ -51,7 +53,7 @@ fn subtitles(c: &mut Criterion) {
             b / 60 % 60,
             b % 60,
             i % 4
-        ));
+        );
     }
     let bytes = srt.as_bytes().to_vec();
     let mut g = c.benchmark_group("subtitles");
@@ -60,7 +62,7 @@ fn subtitles(c: &mut Criterion) {
         b.iter(|| {
             let text = engine::subparse::decode(black_box(&bytes));
             black_box(engine::subparse::parse(&text.text))
-        })
+        });
     });
     g.finish();
 }

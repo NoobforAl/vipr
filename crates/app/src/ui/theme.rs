@@ -297,13 +297,13 @@ pub fn outline_btn(t: Tokens) -> impl Fn(&Theme, button::Status) -> button::Styl
             button::Status::Hovered => (Some(Background::Color(t.hover)), t.text),
             button::Status::Pressed => (Some(Background::Color(mix(t.hover, t.rule, 0.5))), t.text),
             button::Status::Disabled => (None, t.faint),
-            _ => (None, t.text),
+            button::Status::Active => (None, t.text),
         };
         // a disabled button keeps a dim edge
         let edge = match status {
             button::Status::Disabled => with_alpha(t.rule, 0.6),
             button::Status::Hovered | button::Status::Pressed => t.faint,
-            _ => control_edge(t),
+            button::Status::Active => control_edge(t),
         };
         button::Style {
             background: bg,
@@ -322,7 +322,7 @@ pub fn ghost(t: Tokens) -> impl Fn(&Theme, button::Status) -> button::Style {
                 (Some(Background::Color(t.hover)), t.text)
             }
             button::Status::Disabled => (None, t.faint),
-            _ => (None, t.text),
+            button::Status::Active => (None, t.text),
         };
         button::Style {
             background: bg,
@@ -562,7 +562,7 @@ pub fn scroll(t: Tokens) -> impl Fn(&Theme, scrollable::Status) -> scrollable::S
         let thumb = match status {
             scrollable::Status::Dragged { .. } => t.accent,
             scrollable::Status::Hovered { .. } => t.faint,
-            _ => mix(t.rule, t.faint, 0.6),
+            scrollable::Status::Active { .. } => mix(t.rule, t.faint, 0.6),
         };
         let rail = scrollable::Rail {
             background: Some(Background::Color(with_alpha(t.well, 0.7))),
@@ -609,7 +609,7 @@ pub fn pick(t: Tokens) -> impl Fn(&Theme, pick_list::Status) -> pick_list::Style
         let border_color = match status {
             pick_list::Status::Opened { .. } => t.accent,
             pick_list::Status::Hovered => t.faint,
-            _ => control_edge(t),
+            pick_list::Status::Active => control_edge(t),
         };
         pick_list::Style {
             text_color: t.text,
@@ -647,7 +647,7 @@ pub fn search_menu(t: Tokens) -> impl Fn(&Theme) -> iced::overlay::menu::Style {
         text_color: t.text,
         selected_text_color: t.on_accent,
         selected_background: Background::Color(t.accent_fill),
-        shadow: Default::default(),
+        shadow: iced::Shadow::default(),
     }
 }
 

@@ -27,3 +27,6 @@ serde_json = "1.0.154"
 cuda = ["llama-cpp-2/cuda"]
 vulkan = ["llama-cpp-2/vulkan"]
 metal = ["llama-cpp-2/metal"]
+
+[lints]
+workspace = true

@@ -1,0 +1,2 @@
+# names that are not code, so the strict `doc_markdown` lint does not ask for backticks around them
+doc-valid-idents = ["ViPr", "FFmpeg", "OpenRouter", "WeSpeaker", "TranslateGemma", "WebVTT", "WebM", "WhatsApp", "OneDrive", "ChatML", "MoE", ".."]

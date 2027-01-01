@@ -22,3 +22,6 @@ thiserror = "2.0.21"
 
 [dev-dependencies]
 png = "0.18.1"
+
+[lints]
+workspace = true

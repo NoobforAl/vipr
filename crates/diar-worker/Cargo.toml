@@ -12,3 +12,6 @@ engine = { version = "0.1.0", path = "../engine" }
 rustfft = "6.4.1"
 ort = "=2.0.0-rc.15"
 serde_json = "1.0.154"
+
+[lints]
+workspace = true

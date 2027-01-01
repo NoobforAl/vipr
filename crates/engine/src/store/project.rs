@@ -224,7 +224,7 @@ pub fn source_hash(cues: &[TimedText]) -> String {
         );
         h.update(line.as_bytes());
     }
-    h.finalize().iter().map(|b| format!("{b:02x}")).collect()
+    super::fsio::hex(&h.finalize())
 }
 
 // ------------------------------------------------------------------------- import

@@ -367,7 +367,10 @@ fn remove(state: &mut State, id: u64) {
 }
 
 fn lock_problem(state: &State) -> std::sync::MutexGuard<'_, Option<String>> {
-    state.save_problem.lock().unwrap_or_else(|e| e.into_inner())
+    state
+        .save_problem
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 /// Starts the save and returns at once. The file is replaced whole, so the last save wins.
@@ -383,7 +386,9 @@ fn save(state: &mut State) {
             .save()
             .err()
             .map(|e| clean_separators(&tr!("Marks could not be saved: {e}")));
-        *problem.lock().unwrap_or_else(|e| e.into_inner()) = result;
+        *problem
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = result;
         let _ = done.send(());
     });
 }
@@ -442,7 +447,7 @@ fn gap_time(cues: &[SubCue], prev: Option<usize>) -> f64 {
     };
     let end = cues[prev].end;
     match cues.get(prev + 1) {
-        Some(next) if next.start > end => (end + next.start) / 2.0,
+        Some(next) if next.start > end => f64::midpoint(end, next.start),
         Some(next) => next.start,
         None => end,
     }
@@ -765,7 +770,7 @@ pub fn view<'a>(
 }
 
 /// A line of the panel's header buttons, carrying on onto another when it runs out of room.
-fn actions<'a>(buttons: Vec<Element<'a, Msg>>) -> Element<'a, Msg> {
+fn actions(buttons: Vec<Element<'_, Msg>>) -> Element<'_, Msg> {
     crate::layout::flow(buttons, 4.0, Length::Shrink)
 }
 
@@ -861,7 +866,7 @@ fn cue_row<'a>(
 }
 
 /// The words of an utterance with what the AI cleanup removed and added.
-fn change_line<'a>(diff: &'a AiDiff, t: Tokens) -> Element<'a, Msg> {
+fn change_line(diff: &AiDiff, t: Tokens) -> Element<'_, Msg> {
     let plain: Vec<&str> = diff.spans.iter().map(|s| s.text.as_str()).collect();
     let mut spans = Vec::with_capacity(diff.spans.len() * 2);
     for (i, piece) in diff.spans.iter().enumerate() {
@@ -1190,7 +1195,7 @@ mod tests {
         let dir = TestDir::new("jump");
         let mut state = opened(&dir);
         let out = send(&mut state, Msg::Jump(12.5));
-        assert!(matches!(out, Out::PlayAt { job: 7, time } if time == 12.5));
+        assert!(matches!(out, Out::PlayAt { job: 7, time } if (time - 12.5).abs() < 1e-9));
     }
 
     #[test]

@@ -80,7 +80,7 @@ fn known_names(library: &VoiceLibrary, diar_out: &Path, names: &mut Vec<String>)
         }
         // a name the user typed is never replaced, nor used twice
         if names[i].trim().is_empty() && !names.iter().any(|n| n.trim() == name) {
-            names[i] = name.clone();
+            names[i].clone_from(&name);
             filled.push(name);
         }
     }
@@ -194,10 +194,7 @@ fn track(child: &mut Child, cancelled: &AtomicBool) -> Option<Tracked> {
 
 /// Kill the running worker processes (used by Cancel and when the app closes, so nothing keeps the GPU busy).
 pub fn kill_running_worker() {
-    let pids = RUNNING_WORKERS
-        .lock()
-        .map(|g| g.clone())
-        .unwrap_or_default();
+    let pids = RUNNING_WORKERS.lock().map_or_default(|g| g.clone());
     for pid in pids {
         kill_pid(pid);
     }
@@ -318,8 +315,7 @@ fn run_once(
 ) -> Result<Value, Failure> {
     let name = exe
         .file_stem()
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_default();
+        .map_or_default(|s| s.to_string_lossy().into_owned());
     let mut cmd = Command::new(exe);
     cmd.args(args).stdout(Stdio::piped());
     for (k, v) in env {
@@ -371,7 +367,7 @@ fn run_once(
                         .and_then(Value::as_str)
                         .unwrap_or(tr!("unknown error"))
                         .to_string(),
-                )
+                );
             }
             Some("done") => done = Some(v.clone()),
             _ => {}
@@ -526,12 +522,10 @@ fn overall_progress(steps: &[(&str, f32)], step: usize, fraction: f32) -> f32 {
 fn result_stem(path: &Path, n: usize) -> String {
     let stem = path
         .file_stem()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "recording".into());
+        .map_or_else(|| "recording".into(), |n| n.to_string_lossy().into_owned());
     let ext = path
         .extension()
-        .map(|e| e.to_string_lossy().into_owned())
-        .unwrap_or_default();
+        .map_or_default(|e| e.to_string_lossy().into_owned());
     match n {
         0 => stem,
         _ if ext.is_empty() => format!("{stem} ({0})", n + 1),
@@ -624,7 +618,7 @@ fn glossary_entry(term: &str) -> String {
 /// The merged glossary: the terms of the `base` file, then the profile's. A term's `target` is not in
 /// here: the translate worker gets those through its input.
 pub(crate) fn merged_glossary(base: Option<&str>, terms: &[GlossaryTerm]) -> String {
-    let from_base = base.map(parse_glossary_file).unwrap_or_default();
+    let from_base = base.map_or_default(parse_glossary_file);
     let from_profile: Vec<String> = terms.iter().map(|t| glossary_entry(&t.source)).collect();
     let mut out =
         engine::prompts::merge_glossary([from_base.as_slice(), from_profile.as_slice()]).join("\n");
@@ -687,8 +681,7 @@ pub fn run(input: &JobInput, emit: &mut dyn FnMut(Event)) -> Result<(), String> 
     let file_name = input
         .path
         .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
+        .map_or_default(|n| n.to_string_lossy().into_owned());
     let ProjectPaths { dir, stem } = result_paths(&input.path, &input.out_dir);
     std::fs::create_dir_all(&dir).map_err(|e| tr!("cannot create {0}: {e}", dir.display()))?;
 
@@ -863,12 +856,13 @@ pub fn run(input: &JobInput, emit: &mut dyn FnMut(Event)) -> Result<(), String> 
                 });
             }
         }
-        let res = diar_run
-            .map(|h| {
+        let res = diar_run.map_or_else(
+            || Err(tr!("speaker detection did not start").into()),
+            |h| {
                 h.join()
                     .unwrap_or_else(|_| Err(tr!("speaker detection crashed").into()))
-            })
-            .unwrap_or_else(|| Err(tr!("speaker detection did not start").into()));
+            },
+        );
         match res.and_then(|_| std::fs::read_to_string(&diar_out).map_err(|e| e.to_string())) {
             Ok(text) => match serde_json::from_str::<Value>(&text)
                 .ok()
@@ -909,8 +903,7 @@ pub fn run(input: &JobInput, emit: &mut dyn FnMut(Event)) -> Result<(), String> 
         &input
             .path
             .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_default(),
+            .map_or_default(|n| n.to_string_lossy().into_owned()),
         &asr,
         turns.as_deref(),
         &speaker_names,
@@ -970,9 +963,8 @@ pub fn run(input: &JobInput, emit: &mut dyn FnMut(Event)) -> Result<(), String> 
             Err(e) if CANCELLED.load(Ordering::SeqCst) => return Err(e),
             Ok(text) => {
                 let v: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
-                let refined: Vec<(usize, String, Option<usize>)> = v["utterances"]
-                    .as_array()
-                    .map(|a| {
+                let refined: Vec<(usize, String, Option<usize>)> =
+                    v["utterances"].as_array().map_or_default(|a| {
                         a.iter()
                             .filter_map(|u| {
                                 let id = u["id"].as_u64()? as usize;
@@ -985,8 +977,7 @@ pub fn run(input: &JobInput, emit: &mut dyn FnMut(Event)) -> Result<(), String> 
                                 Some((id, text, speaker))
                             })
                             .collect()
-                    })
-                    .unwrap_or_default();
+                    });
                 if refined.is_empty() {
                     emit(Event::Note(
                         tr!("The text cleanup returned nothing; keeping the original text.").into(),
@@ -1397,6 +1388,8 @@ impl Drop for TempFile {
 
 #[cfg(test)]
 mod tests {
+    use std::fmt::Write as _;
+
     use engine::project::TranslationCue;
 
     use super::*;
@@ -2008,13 +2001,14 @@ mod tests {
         let path = dir.join(file);
         let mut text = String::from("@echo off\r\n");
         for l in lines {
-            text.push_str(&format!("echo {l}\r\n"));
+            let _ = write!(text, "echo {l}\r\n");
         }
         // leaves a trace, so a test can tell whether it ran
-        text.push_str(&format!(
+        let _ = write!(
+            text,
             "echo ran> \"{}.ran\"\r\nexit /b {code}\r\n",
             path.display()
-        ));
+        );
         std::fs::write(&path, text).unwrap();
         path
     }

@@ -131,12 +131,11 @@ fn strip_tokens(s: &str) -> String {
                 .or_else(|| llama2_sys_token(tail))
                 .or_else(|| tag_token(tail, out.chars().last()))
         };
-        match len {
-            Some(len) => rest = &tail[len..],
-            None => {
-                out.push_str(&tail[..1]);
-                rest = &tail[1..];
-            }
+        if let Some(len) = len {
+            rest = &tail[len..];
+        } else {
+            out.push_str(&tail[..1]);
+            rest = &tail[1..];
         }
     }
     out.push_str(rest);

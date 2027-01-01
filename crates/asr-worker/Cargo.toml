@@ -18,3 +18,6 @@ whisper-rs = "0.16.0"
 cuda = ["whisper-rs/cuda"]
 vulkan = ["whisper-rs/vulkan"]
 metal = ["whisper-rs/metal"]
+
+[lints]
+workspace = true

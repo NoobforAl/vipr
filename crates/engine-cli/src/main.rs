@@ -20,7 +20,7 @@ struct Cli {
     /// Path to models.json (default: search upwards from the current folder, then next to the exe)
     #[arg(long, global = true, env = "MT_REGISTRY")]
     registry: Option<PathBuf>,
-    /// Folder for downloaded models (default: per-user data folder, or MT_MODELS_DIR)
+    /// Folder for downloaded models (default: per-user data folder, or `MT_MODELS_DIR`)
     #[arg(long, global = true)]
     models_dir: Option<PathBuf>,
     #[command(subcommand)]
@@ -144,8 +144,7 @@ fn main() -> Result<()> {
                 for (i, g) in d.gpus.iter().enumerate() {
                     let vram = g
                         .vram_mb
-                        .map(|m| format!("{m} MiB"))
-                        .unwrap_or_else(|| "VRAM unknown".into());
+                        .map_or_else(|| "VRAM unknown".into(), |m| format!("{m} MiB"));
                     println!(
                         "{} [{i}] {} ({vram})",
                         if d.recommended_gpu == Some(i) {
@@ -277,7 +276,7 @@ fn main() -> Result<()> {
                     ) else {
                         continue;
                     };
-                    let (a, b) = (*a as f64, *b as f64);
+                    let (a, b) = (f64::from(*a), f64::from(*b));
                     sab += a * b;
                     saa += a * a;
                     sbb += b * b;
@@ -291,7 +290,7 @@ fn main() -> Result<()> {
             let n = ours.len().min(theirs.len());
             let (mut sab, mut saa, mut sbb) = (0f64, 0f64, 0f64);
             for i in 0..n {
-                let (a, b) = (ours[i] as f64, theirs[i] as f64);
+                let (a, b) = (f64::from(ours[i]), f64::from(theirs[i]));
                 sab += a * b;
                 saa += a * a;
                 sbb += b * b;
@@ -304,8 +303,7 @@ fn main() -> Result<()> {
                 "{}: ours {:.2} s | reference {:.2} s | diff {:+.3} s | best match {:.4} at shift {:+.1} ms",
                 input
                     .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_default(),
+                    .map_or_default(|n| n.to_string_lossy().into_owned()),
                 ours.len() as f64 / 16e3,
                 theirs.len() as f64 / 16e3,
                 (ours.len() as f64 - theirs.len() as f64) / 16e3,

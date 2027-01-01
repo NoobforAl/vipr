@@ -82,7 +82,7 @@ pub fn assign_speaker(turns: &[DiarTurn], t0: f64, t1: f64) -> Option<usize> {
         return Some(s);
     }
     // in a gap (or a zero-length word on a boundary): nearest turn by distance to its edge
-    let mid = (t0 + t1) / 2.0;
+    let mid = f64::midpoint(t0, t1);
     turns
         .iter()
         .min_by(|a, b| dist(a, mid).total_cmp(&dist(b, mid)))

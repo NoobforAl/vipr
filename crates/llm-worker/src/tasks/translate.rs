@@ -561,7 +561,10 @@ You are a professional English (en) to Persian (fa)"
         )
         .unwrap_err();
         assert!(err.to_string().contains("Filipino"), "{err}");
-        assert!(chat.asked.is_empty());
+        assert_eq!(
+            chat.asked,
+            [] as [(std::string::String, std::string::String, usize); 0]
+        );
     }
 
     fn mock<F: FnMut(&str) -> Result<String>>(answer: F) -> Mock<F> {
@@ -648,7 +651,7 @@ You are a professional English (en) to Persian (fa)"
                 .iter()
                 .enumerate()
                 .all(|(i, c)| c.id == i as u64 + 1
-                    && c.start == c.id as f64
+                    && (c.start - c.id as f64).abs() < 1e-9
                     && c.status == CueStatus::Translated
                     && c.text == "ترجمه خط"
                     && c.source.starts_with("spoken line"))
@@ -808,7 +811,7 @@ You are a professional English (en) to Persian (fa)"
         let mut chat = mock(|u| Ok(good(u)));
         let mut seen = Vec::new();
         let out = translate(&mut chat, &input(cues), Some(&path), &mut |d, t| {
-            seen.push((d, t))
+            seen.push((d, t));
         })
         .unwrap();
         assert_eq!(out.stats.resumed, MAX_CHUNK_CUES);
@@ -1072,7 +1075,7 @@ You are a professional English (en) to Persian (fa)"
             assert_eq!(c.id, 122 + i as u64);
             assert_eq!(c.start, c.id as f64, "times don't change");
             assert_eq!(c.status, CueStatus::Translated);
-            assert!(!c.text.is_empty());
+            assert_ne!(c.text, "");
             assert_ne!(c.text, sentence, "no cue holds the whole sentence");
         }
         let spread: Vec<&str> = out.cues[..3].iter().map(|c| c.text.as_str()).collect();
@@ -1287,7 +1290,7 @@ You are a professional English (en) to Persian (fa)"
         let job = glossary_job(vec![cue(1, "We moved it to cloudflare.")]);
         let out = translate(&mut chat, &job, None, &mut |_, _| {}).unwrap();
         assert_eq!(out.cues[0].text, "آن را به Cloudflare منتقل کردیم");
-        assert!(out.cues[0].flags.is_empty());
+        assert_eq!(out.cues[0].flags, [] as [engine::project::CueFlag; 0]);
         assert_eq!(chat.asked.len(), 2);
         let prompt = &chat.asked[0].1;
         assert!(
@@ -1318,7 +1321,7 @@ You are a professional English (en) to Persian (fa)"
         let out = translate(&mut chat, &job, None, &mut |_, _| {}).unwrap();
         assert_eq!(out.cues[0].text, "Cloudflare.");
         assert_eq!(out.cues[0].status, CueStatus::Translated);
-        assert!(out.cues[0].flags.is_empty());
+        assert_eq!(out.cues[0].flags, [] as [engine::project::CueFlag; 0]);
         assert_eq!(chat.asked.len(), 1);
     }
 
@@ -1343,7 +1346,7 @@ You are a professional English (en) to Persian (fa)"
         let mut chat = mock(|_: &str| Ok("1|ما باید این کد را ادغام کنیم.".to_string()));
         let job = glossary_job(vec![cue(1, "We have to merge this code.")]);
         let out = translate(&mut chat, &job, None, &mut |_, _| {}).unwrap();
-        assert!(out.cues[0].flags.is_empty());
+        assert_eq!(out.cues[0].flags, [] as [engine::project::CueFlag; 0]);
         assert_eq!(chat.asked.len(), 1, "no retry for a hint");
         let prompt = &chat.asked[0].1;
         assert!(prompt.contains("may come up: merge."), "{prompt}");
@@ -1456,6 +1459,9 @@ You are a professional English (en) to Persian (fa)"
         let twice = input(vec![cue(1, "a"), cue(1, "b")]);
         let err = translate(&mut chat, &twice, None, &mut |_, _| {}).unwrap_err();
         assert!(err.to_string().contains("twice"));
-        assert!(chat.asked.is_empty());
+        assert_eq!(
+            chat.asked,
+            [] as [(std::string::String, std::string::String, usize); 0]
+        );
     }
 }

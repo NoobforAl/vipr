@@ -161,25 +161,22 @@ impl VoiceLibrary {
             added: workspace::now(),
         };
         let key = name.to_lowercase();
-        match self
+        if let Some(voice) = self
             .voices
             .iter_mut()
             .find(|v| v.name.to_lowercase() == key)
         {
-            Some(voice) => {
-                voice.prints.push(sample);
-                let extra = voice.prints.len().saturating_sub(MAX_PRINTS);
-                voice.prints.drain(..extra);
-            }
-            None => {
-                let id = self.next_id.max(1);
-                self.next_id = id + 1;
-                self.voices.push(Voice {
-                    id,
-                    name: name.to_string(),
-                    prints: vec![sample],
-                });
-            }
+            voice.prints.push(sample);
+            let extra = voice.prints.len().saturating_sub(MAX_PRINTS);
+            voice.prints.drain(..extra);
+        } else {
+            let id = self.next_id.max(1);
+            self.next_id = id + 1;
+            self.voices.push(Voice {
+                id,
+                name: name.to_string(),
+                prints: vec![sample],
+            });
         }
         Ok(())
     }

@@ -305,7 +305,7 @@ impl AudioReader {
         // SAFETY: a zeroed layout is valid to fill in, and default layouts own nothing
         let layout = unsafe {
             let mut layout: ffi::AVChannelLayout = std::mem::zeroed();
-            ffi::av_channel_layout_default(&mut layout, i32::from(channels));
+            ffi::av_channel_layout_default(&raw mut layout, i32::from(channels));
             graph::describe_layout(&layout)
         };
         // the source fills gaps with silence, so the count of samples stays the time
@@ -335,6 +335,8 @@ impl AudioReader {
                 self.have = self.frame.nb_samples as usize * self.channels;
             }
             let n = (self.have - self.used).min(want - written);
+            // FFmpeg aligns a float sample plane for f32
+            #[allow(clippy::cast_ptr_alignment)]
             // SAFETY: the chain gives packed f32 frames with this many channels
             let samples =
                 unsafe { std::slice::from_raw_parts(self.frame.data[0].cast::<f32>(), self.have) };

@@ -2,6 +2,7 @@
 //! picture they sit. Written out as an ASS file, the format ffmpeg's subtitle renderer (libass) reads natively.
 
 use serde::{Deserialize, Serialize};
+use std::fmt::Write as _;
 
 use crate::subtitles::Cue;
 
@@ -155,12 +156,13 @@ pub fn to_ass(cues: &[Cue], style: &SubtitleStyle) -> String {
         style.style_line()
     );
     for c in cues {
-        out.push_str(&format!(
-            "Dialogue: 0,{},{},Default,,0,0,0,,{}\n",
+        let _ = writeln!(
+            out,
+            "Dialogue: 0,{},{},Default,,0,0,0,,{}",
             ass_time(c.start),
             ass_time(c.end),
             ass_text(&c.text)
-        ));
+        );
     }
     out
 }

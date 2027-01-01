@@ -238,7 +238,7 @@ pub fn locate_registry() -> Option<std::path::PathBuf> {
     }
     if let Some(dir) = std::env::current_exe()
         .ok()
-        .and_then(|e| e.parent().map(|p| p.to_path_buf()))
+        .and_then(|e| e.parent().map(std::path::Path::to_path_buf))
     {
         starts.push(dir);
     }

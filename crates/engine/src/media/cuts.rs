@@ -4,6 +4,7 @@
 //! keeps its own times: only an export closes the gaps.
 
 use serde::{Deserialize, Serialize};
+use std::fmt::Write as _;
 
 /// A cut shorter than this is a slip of the hand, not an edit.
 pub const MIN_CUT_SECONDS: f64 = 0.2;
@@ -117,46 +118,49 @@ pub fn filter_complex(
     };
     let mut graph = String::new();
     if let Some(filter) = video {
-        graph.push_str(&format!("[0:v:0]{filter},split={n}"));
+        let _ = write!(graph, "[0:v:0]{filter},split={n}");
         for i in 0..n {
-            graph.push_str(&format!("[vs{i}]"));
+            let _ = write!(graph, "[vs{i}]");
         }
         graph.push(';');
     }
     if with_audio {
-        graph.push_str(&format!("[0:a:0]asplit={n}"));
+        let _ = write!(graph, "[0:a:0]asplit={n}");
         for i in 0..n {
-            graph.push_str(&format!("[as{i}]"));
+            let _ = write!(graph, "[as{i}]");
         }
         graph.push(';');
     }
     for (i, (start, end)) in parts.iter().enumerate() {
         if video.is_some() {
-            graph.push_str(&format!(
+            let _ = write!(
+                graph,
                 "[vs{i}]trim={},setpts=PTS-STARTPTS[v{i}];",
                 range(*start, *end)
-            ));
+            );
         }
         if with_audio {
-            graph.push_str(&format!(
+            let _ = write!(
+                graph,
                 "[as{i}]atrim={},asetpts=PTS-STARTPTS[a{i}];",
                 range(*start, *end)
-            ));
+            );
         }
     }
     for i in 0..n {
         if video.is_some() {
-            graph.push_str(&format!("[v{i}]"));
+            let _ = write!(graph, "[v{i}]");
         }
         if with_audio {
-            graph.push_str(&format!("[a{i}]"));
+            let _ = write!(graph, "[a{i}]");
         }
     }
-    graph.push_str(&format!(
+    let _ = write!(
+        graph,
         "concat=n={n}:v={}:a={}",
         usize::from(video.is_some()),
         usize::from(with_audio)
-    ));
+    );
     if video.is_some() {
         graph.push_str("[v]");
     }

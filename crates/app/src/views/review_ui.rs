@@ -402,7 +402,7 @@ impl Writer {
     }
 
     /// True when memory holds something the disk doesn't have yet.
-    fn pending(&self) -> bool {
+    fn pending(self) -> bool {
         self.in_flight || self.want_json || self.want_outputs
     }
 }
@@ -1036,7 +1036,7 @@ fn confirm_fill_view<'a>(side: Side, undecided: usize, t: Tokens) -> Element<'a,
     .into()
 }
 
-fn status_view<'a>(state: &'a State, undecided: usize, t: Tokens) -> Element<'a, Msg> {
+fn status_view(state: &State, undecided: usize, t: Tokens) -> Element<'_, Msg> {
     if let Some(error) = state.write_error.as_ref().or(state.error.as_ref()) {
         return container(text(lang::clean_separators(error)).size(13).color(t.bad))
             .max_width(420)
@@ -1777,7 +1777,7 @@ mod tests {
             ..State::default()
         };
         let (_, out) = update(&mut state, Msg::Play(2));
-        assert!(matches!(out, Out::PlayAt { job: 8, time } if time == 2.0));
+        assert!(matches!(out, Out::PlayAt { job: 8, time } if (time - 2.0).abs() < 1e-9));
     }
 
     #[test]

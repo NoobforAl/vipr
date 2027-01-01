@@ -168,7 +168,7 @@ impl ModelStore {
             .build()
             .map_err(|x| Error::Http(x.to_string()))?;
 
-        let mut have = fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
+        let mut have = fs::metadata(&part).map_or(0, |m| m.len());
         let mut attempt = 0;
         loop {
             attempt += 1;
@@ -262,11 +262,7 @@ pub fn sha256_file(path: &Path) -> Result<String> {
         }
         hasher.update(&buf[..n]);
     }
-    Ok(hasher
-        .finalize()
-        .iter()
-        .map(|b| format!("{b:02x}"))
-        .collect())
+    Ok(crate::store::fsio::hex(&hasher.finalize()))
 }
 
 #[cfg(test)]

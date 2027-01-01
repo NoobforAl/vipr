@@ -219,7 +219,7 @@ impl<C: Chat> Refiner<C> {
         let keep_caps: HashSet<String> = self
             .glossary
             .iter()
-            .flat_map(|t| t.split_whitespace().map(|w| w.to_lowercase()))
+            .flat_map(|t| t.split_whitespace().map(str::to_lowercase))
             .collect();
         let mut stats = Stats::default();
         let mut changes: Vec<Change> = Vec::new();
@@ -353,7 +353,10 @@ mod tests {
 
     fn refiner(replies: &[&str]) -> Refiner<Mock> {
         let mock = Mock {
-            replies: replies.iter().map(|s| s.to_string()).collect(),
+            replies: replies
+                .iter()
+                .map(std::string::ToString::to_string)
+                .collect(),
             asked: vec![],
         };
         Refiner::new(

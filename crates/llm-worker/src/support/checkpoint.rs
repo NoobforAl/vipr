@@ -128,7 +128,7 @@ mod tests {
     fn missing_file_means_no_cues_and_parents_are_created() {
         let path = TestPath::new("missing");
         let (_cp, cues) = Checkpoint::open(&path.0).unwrap();
-        assert!(cues.is_empty());
+        assert_eq!(cues, [] as [engine::project::TranslationCue; 0]);
     }
 
     #[test]

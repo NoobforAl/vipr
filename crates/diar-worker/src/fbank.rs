@@ -80,7 +80,9 @@ pub fn compute_fbank(samples: &[f32]) -> Result<(usize, Vec<f32>)> {
     for f in 0..frames {
         frame.copy_from_slice(&samples[f * FRAME_SHIFT..f * FRAME_SHIFT + FRAME_LENGTH]);
         let mean = frame.iter().sum::<f32>() / FRAME_LENGTH as f32;
-        frame.iter_mut().for_each(|s| *s -= mean);
+        for s in &mut frame {
+            *s -= mean;
+        }
         for i in (1..FRAME_LENGTH).rev() {
             frame[i] -= PREEMPHASIS * frame[i - 1];
         }
